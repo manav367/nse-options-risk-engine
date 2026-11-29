@@ -14,6 +14,16 @@ export interface MarketSpotResponse {
   yfinance_live: boolean
 }
 
+export interface LiveTickResponse {
+  symbol: string
+  spot_price: number
+  atm_strike: number
+  lower_strike: number
+  upper_strike: number
+  data_source: string
+  timestamp: string
+}
+
 export interface GreeksPricingRequest {
   spot: number
   strike: number
@@ -71,6 +81,10 @@ export interface IngestChainResponse {
   rows_inserted: number
   contracts_ingested: number
   spot_price: number
+  atm_strike: number
+  lower_strike: number
+  upper_strike: number
+  expiry_date: string
   realized_vol: number
   data_source: string
   source: string
@@ -80,19 +94,27 @@ export interface IngestChainResponse {
 
 export interface StrikeOIBreakdown {
   strike: number
-  call_oi: number
-  put_oi: number
+  strike_price: number
   call_ltp: number
-  put_ltp: number
   call_iv: number
-  put_iv: number
   call_delta: number
+  call_oi: number
+  call_is_itm: boolean
+  put_ltp: number
+  put_iv: number
   put_delta: number
+  put_oi: number
+  put_is_itm: boolean
 }
 
 export interface ChainAnalyticsResponse {
   symbol: string
+  expiry_date: string
   spot_price: number
+  atm_strike: number | null
+  lower_strike: number | null
+  upper_strike: number | null
+  max_single_strike_oi: number
   realized_vol: number
   data_source: string
   total_put_oi: number
@@ -136,7 +158,7 @@ export function formatINR(value: number): string {
 export function formatCompactNumber(value: number): string {
   if (value >= 1e7) return `${(value / 1e7).toFixed(2)}Cr`
   if (value >= 1e5) return `${(value / 1e5).toFixed(1)}L`
-  if (value >= 1e3) return `${(value / 1e3).toFixed(0)}K`
+  if (value >= 1e3) return `${(value / 1e3).toFixed(1)}K`
   return String(value)
 }
 
@@ -173,6 +195,9 @@ export const apiClient = {
   getMarketSpot: (symbol: string): Promise<MarketSpotResponse> =>
     fetchJson<MarketSpotResponse>(`/market/spot/${encodeURIComponent(symbol)}`),
 
+  getLiveTick: (symbol: string): Promise<LiveTickResponse> =>
+    fetchJson<LiveTickResponse>(`/market/live-tick/${encodeURIComponent(symbol)}`),
+
   calculateGreeks: (payload: GreeksPricingRequest): Promise<GreeksPricingResponse> =>
     fetchJson<GreeksPricingResponse>('/pricing/greeks', {
       method: 'POST',
@@ -185,11 +210,15 @@ export const apiClient = {
       body: JSON.stringify(payload),
     }),
 
-  ingestOptionChain: (symbol: string, daysToExpiry = 7): Promise<IngestChainResponse> =>
-    fetchJson<IngestChainResponse>(
-      `/etl/ingest/${encodeURIComponent(symbol)}?days_to_expiry=${encodeURIComponent(String(daysToExpiry))}`,
-      { method: 'POST' },
-    ),
+  ingestOptionChain: (symbol: string, daysToExpiry?: number): Promise<IngestChainResponse> => {
+    const query =
+      daysToExpiry !== undefined
+        ? `?days_to_expiry=${encodeURIComponent(String(daysToExpiry))}`
+        : ''
+    return fetchJson<IngestChainResponse>(`/etl/ingest/${encodeURIComponent(symbol)}${query}`, {
+      method: 'POST',
+    })
+  },
 
   getChainAnalytics: (symbol: string): Promise<ChainAnalyticsResponse> =>
     fetchJson<ChainAnalyticsResponse>(`/analytics/${encodeURIComponent(symbol)}`),

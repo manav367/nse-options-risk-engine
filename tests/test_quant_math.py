@@ -253,26 +253,43 @@ def test_fastapi_full_pipeline_integration(isolated_client: TestClient) -> None:
     assert var_body["gamma"] < 0.0
     assert var_body["delta_gamma_var_inr"] > var_body["delta_normal_var_inr"]
 
-    # 4. POST /etl/ingest/NIFTY (mocked yfinance + fallback skew so CI is fast & deterministic)
-    mock_yf = {
+    # 4. POST /etl/ingest/NIFTY (mocked curl_cffi live chain so CI is fast & offline-safe)
+    mock_live = {
         "symbol": "NIFTY",
-        "ticker": "^NSEI",
-        "spot_price": 24650.0,
+        "spot_price": 25600.0,
+        "expiry_date": "03-Dec-2026",
+        "days_to_expiry": 4,
         "realized_vol": 0.1420,
-        "yfinance_live": True,
+        "contracts": [
+            {
+                "strike_price": 25500.0,
+                "option_type": "PE",
+                "ltp": 88.0,
+                "open_interest": 165000,
+                "implied_volatility": 0.145,
+                "delta": -0.38,
+                "gamma": 0.0012,
+            },
+            {
+                "strike_price": 25700.0,
+                "option_type": "CE",
+                "ltp": 82.0,
+                "open_interest": 150000,
+                "implied_volatility": 0.139,
+                "delta": 0.40,
+                "gamma": 0.0012,
+            },
+        ],
     }
-    with (
-        patch("app.data_ingestor.fetch_yfinance_market_context", return_value=mock_yf),
-        patch("app.data_ingestor.fetch_option_chain", side_effect=ConnectionError("Offline")),
-    ):
+    with patch("app.data_ingestor.fetch_live_nse_option_chain", return_value=mock_live):
         ingest_res = isolated_client.post("/etl/ingest/NIFTY")
     assert ingest_res.status_code == 200
     ingest_body = ingest_res.json()
     assert ingest_body["symbol"] == "NIFTY"
-    assert ingest_body["rows_inserted"] > 0
-    assert ingest_body["spot_price"] == 24650.0
-    assert ingest_body["realized_vol"] == 0.1420
-    assert ingest_body["data_source"] == "YFINANCE SPOT + SKEW"
+    assert ingest_body["rows_inserted"] == 2
+    assert ingest_body["spot_price"] == 25600.0
+    assert ingest_body["expiry_date"] == "03-Dec-2026"
+    assert ingest_body["data_source"] == "NSE OFFICIAL LIVE"
 
     # 5. GET /analytics/NIFTY
     analytics_res = isolated_client.get("/analytics/NIFTY")

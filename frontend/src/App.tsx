@@ -17,13 +17,18 @@ import { PortfolioVarTab } from './components/PortfolioVarTab'
 type WorkspaceTab = 'pricer' | 'portfolio' | 'chain'
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>('pricer')
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>('chain')
   const [symbol, setSymbol] = useState<IndexSymbol>('NIFTY')
   const [etlDte, setEtlDte] = useState<number>(7)
 
   const [healthStatus, setHealthStatus] = useState<'checking' | 'online' | 'offline'>('checking')
   const [engineVersion, setEngineVersion] = useState<string>('0.1.0')
   const [errorBanner, setErrorBanner] = useState<string | null>(null)
+
+  // Live Spot & 15s Auto-Polling state
+  const [liveSpot, setLiveSpot] = useState<number>(24200)
+  const [livePolling, setLivePolling] = useState<boolean>(false)
+  const [lastTickTime, setLastTickTime] = useState<string | null>(null)
 
   // Tab 1: Option Pricer & Payoff state
   const [pricerForm, setPricerForm] = useState<PricerFormState>({
@@ -66,12 +71,14 @@ export default function App() {
   const [analytics, setAnalytics] = useState<ChainAnalyticsResponse | null>(null)
   const [etlLoading, setEtlLoading] = useState<boolean>(false)
 
-  const etlDteRef = useRef<number>(etlDte)
-  etlDteRef.current = etlDte
   const initialMountRef = useRef<boolean>(true)
 
   const runEtlAndSync = useCallback(
-    async (targetSymbol: IndexSymbol, targetDte: number, resetPortfolioStraddle: boolean) => {
+    async (
+      targetSymbol: IndexSymbol,
+      dteOverride: number | undefined,
+      resetPortfolioStraddle: boolean,
+    ) => {
       setEtlLoading(true)
       setErrorBanner(null)
       try {
@@ -79,34 +86,38 @@ export default function App() {
         setHealthStatus('online')
         setEngineVersion(health.version)
 
-        const ingestRes = await apiClient.ingestOptionChain(targetSymbol, targetDte)
+        const ingestRes = await apiClient.ingestOptionChain(targetSymbol, dteOverride)
         const chainRes = await apiClient.getChainAnalytics(targetSymbol)
 
-        const liveSpot = chainRes.spot_price || ingestRes.spot_price
+        const fetchedSpot = chainRes.spot_price || ingestRes.spot_price
         const liveVol = chainRes.realized_vol || ingestRes.realized_vol || 0.145
-        const atmStrike = snapStrikeToAtm(liveSpot, targetSymbol)
+        const activeDte = Math.max(1, Math.round(ingestRes.days_to_expiry || 7))
+        const atmStrike = chainRes.atm_strike ?? snapStrikeToAtm(fetchedSpot, targetSymbol)
         const twoLots = NSE_LOT_SIZES[targetSymbol] * 2
 
         setAnalytics(chainRes)
+        setLiveSpot(fetchedSpot)
+        setLastTickTime(chainRes.captured_at)
+        setEtlDte(activeDte)
 
-        // Synchronize Option Pricer inputs to live yfinance spot, ATM strike & realized vol
+        // Synchronize Option Pricer inputs to live NSE spot, ATM strike, active DTE & IV
         setPricerForm((prev) => ({
           ...prev,
-          spot: liveSpot,
+          spot: fetchedSpot,
           strike: atmStrike,
-          days_to_expiry: targetDte,
+          days_to_expiry: activeDte,
           volatility: liveVol,
         }))
 
-        // Synchronize Portfolio Spot & benchmark vol (and re-center 2-lot ATM straddle on symbol switch / sync)
-        setPortfolioSpot(liveSpot)
+        // Synchronize Portfolio Spot & benchmark vol
+        setPortfolioSpot(fetchedSpot)
         setAnnualVol(liveVol)
         if (resetPortfolioStraddle) {
           setLegs([
             {
               id: crypto.randomUUID(),
               strike: atmStrike,
-              days_to_expiry: targetDte,
+              days_to_expiry: activeDte,
               option_type: 'CE',
               quantity: -twoLots,
               iv: liveVol,
@@ -114,7 +125,7 @@ export default function App() {
             {
               id: crypto.randomUUID(),
               strike: atmStrike,
-              days_to_expiry: targetDte,
+              days_to_expiry: activeDte,
               option_type: 'PE',
               quantity: -twoLots,
               iv: liveVol,
@@ -138,16 +149,33 @@ export default function App() {
   useEffect(() => {
     const isInitial = initialMountRef.current
     initialMountRef.current = false
-    // Keep pre-loaded Short 2-Lot (-130) straddle intact on initial load while syncing live spot;
-    // re-center straddle legs whenever user actively switches between NIFTY and BANKNIFTY.
-    void runEtlAndSync(symbol, etlDteRef.current, !isInitial)
+    void runEtlAndSync(symbol, undefined, !isInitial)
   }, [symbol, runEtlAndSync])
+
+  // LIVE POLLING (15s) interval: refreshes live spot tick & option chain automatically
+  useEffect(() => {
+    if (!livePolling || healthStatus !== 'online') return
+    const timer = window.setInterval(async () => {
+      try {
+        const tick = await apiClient.getLiveTick(symbol)
+        setLiveSpot(tick.spot_price)
+        setLastTickTime(tick.timestamp)
+        const ingestRes = await apiClient.ingestOptionChain(symbol)
+        const chainRes = await apiClient.getChainAnalytics(symbol)
+        setAnalytics(chainRes)
+        setLiveSpot(chainRes.spot_price || ingestRes.spot_price || tick.spot_price)
+      } catch {
+        // Keep last valid state on transient tick timeout
+      }
+    }, 15000)
+    return () => window.clearInterval(timer)
+  }, [livePolling, healthStatus, symbol])
 
   // Poll /health every 3s when offline so dashboard recovers automatically
   useEffect(() => {
     if (healthStatus !== 'offline') return
     const timer = window.setInterval(() => {
-      void runEtlAndSync(symbol, etlDteRef.current, false)
+      void runEtlAndSync(symbol, undefined, false)
     }, 3000)
     return () => window.clearInterval(timer)
   }, [healthStatus, symbol, runEtlAndSync])
@@ -246,15 +274,30 @@ export default function App() {
                     BSM · r=6.80% · 252d
                   </span>
                 </div>
-                <p className="font-mono text-[11px] text-slate-400">
-                  {symbol} Spot:{' '}
-                  <span className="text-cyan-300 font-semibold tabular-nums">
-                    {analytics
-                      ? analytics.spot_price.toLocaleString('en-IN', { minimumFractionDigits: 2 })
-                      : '—'}
+                <div className="mt-0.5 flex flex-wrap items-center gap-2 font-mono text-[11px] text-slate-400">
+                  <span>
+                    {symbol} Spot:{' '}
+                    <span className="text-cyan-300 font-semibold tabular-nums">
+                      ₹{liveSpot.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                    </span>
                   </span>
-                  {analytics ? ` · ${analytics.data_source}` : ''}
-                </p>
+                  {analytics?.expiry_date && (
+                    <span className="rounded border border-cyan-500/35 bg-cyan-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-cyan-300">
+                      Expiry: {analytics.expiry_date}
+                    </span>
+                  )}
+                  {analytics?.data_source && (
+                    <span
+                      className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${
+                        analytics.data_source.toUpperCase().includes('NSE')
+                          ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-300'
+                          : 'border-amber-500/40 bg-amber-500/10 text-amber-300'
+                      }`}
+                    >
+                      {analytics.data_source}
+                    </span>
+                  )}
+                </div>
               </div>
             </div>
 
@@ -343,7 +386,7 @@ export default function App() {
             </div>
             <button
               type="button"
-              onClick={() => void runEtlAndSync(symbol, etlDte, false)}
+              onClick={() => void runEtlAndSync(symbol, undefined, false)}
               className="rounded border border-rose-400/40 px-2.5 py-1 font-mono text-[11px] hover:bg-rose-500/20 cursor-pointer"
             >
               Retry
@@ -384,8 +427,12 @@ export default function App() {
             dte={etlDte}
             onDteChange={setEtlDte}
             analytics={analytics}
+            liveSpot={liveSpot}
+            livePolling={livePolling}
+            onToggleLivePolling={() => setLivePolling((prev) => !prev)}
+            lastTickTime={lastTickTime}
             loading={etlLoading}
-            onRunEtl={() => void runEtlAndSync(symbol, etlDte, true)}
+            onRunEtl={() => void runEtlAndSync(symbol, undefined, true)}
           />
         )}
       </main>

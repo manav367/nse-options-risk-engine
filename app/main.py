@@ -12,7 +12,11 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy.orm import Session
 
 from app import __version__
-from app.data_ingestor import fetch_yfinance_market_context, ingest_nse_option_chain
+from app.data_ingestor import (
+    fetch_live_spot_tick,
+    fetch_yfinance_market_context,
+    ingest_nse_option_chain,
+)
 from app.database import get_db, get_pcr_and_max_oi_analytics, init_db
 from app.quant_math import (
     DEFAULT_RISK_FREE_RATE,
@@ -73,6 +77,18 @@ class MarketSpotResponse(BaseModel):
     spot_price: float
     realized_vol: float
     yfinance_live: bool
+
+
+class LiveTickResponse(BaseModel):
+    """Fast live spot tick and bracketing strikes for floating Spot Divider rendering."""
+
+    symbol: str
+    spot_price: float
+    atm_strike: float
+    lower_strike: float
+    upper_strike: float
+    data_source: str
+    timestamp: str
 
 
 class GreeksPricingRequest(BaseModel):
@@ -175,6 +191,10 @@ class IngestChainResponse(BaseModel):
     rows_inserted: int
     contracts_ingested: int
     spot_price: float
+    atm_strike: float
+    lower_strike: float
+    upper_strike: float
+    expiry_date: str
     realized_vol: float
     data_source: str
     source: str
@@ -183,24 +203,32 @@ class IngestChainResponse(BaseModel):
 
 
 class StrikeOIBreakdown(BaseModel):
-    """Per-strike Call and Put Open Interest, LTP, IV, and Delta breakdown."""
+    """Per-strike Call and Put Open Interest, LTP, IV, Delta, and ITM/OTM flags."""
 
     strike: float
-    call_oi: int
-    put_oi: int
+    strike_price: float
     call_ltp: float = 0.0
-    put_ltp: float = 0.0
     call_iv: float = 0.0
-    put_iv: float = 0.0
     call_delta: float = 0.0
+    call_oi: int
+    call_is_itm: bool = False
+    put_ltp: float = 0.0
+    put_iv: float = 0.0
     put_delta: float = 0.0
+    put_oi: int
+    put_is_itm: bool = False
 
 
 class ChainAnalyticsResponse(BaseModel):
-    """PCR, Max-OI support/resistance, and strike-level OI breakdown for the latest batch."""
+    """PCR, Max-OI support/resistance, spot bracket, and strike-level OI breakdown."""
 
     symbol: str
+    expiry_date: str
     spot_price: float
+    atm_strike: float | None = None
+    lower_strike: float | None = None
+    upper_strike: float | None = None
+    max_single_strike_oi: int = 0
     realized_vol: float
     data_source: str
     total_put_oi: int
@@ -239,6 +267,16 @@ def get_market_spot(symbol: str) -> MarketSpotResponse:
         raise HTTPException(status_code=400, detail="Symbol cannot be empty.")
     ctx = fetch_yfinance_market_context(clean_symbol)
     return MarketSpotResponse(**ctx)
+
+
+@app.get("/market/live-tick/{symbol}", response_model=LiveTickResponse, tags=["Market"])
+def get_live_market_tick(symbol: str) -> LiveTickResponse:
+    """Return fast live underlying spot tick and bracketing strikes without rebuilding SQL."""
+    clean_symbol = symbol.strip().upper()
+    if not clean_symbol:
+        raise HTTPException(status_code=400, detail="Symbol cannot be empty.")
+    tick = fetch_live_spot_tick(clean_symbol)
+    return LiveTickResponse(**tick)
 
 
 @app.post("/pricing/greeks", response_model=GreeksPricingResponse, tags=["Pricing"])
@@ -306,7 +344,11 @@ def calculate_portfolio_risk_legacy(positions: list[OptionPosition]) -> dict[str
 @app.post("/etl/ingest/{symbol}", response_model=IngestChainResponse, tags=["ETL"])
 def ingest_symbol_option_chain(
     symbol: str,
-    days_to_expiry: float = Query(default=7.0, ge=0.0, description="Calendar days to expiry"),
+    days_to_expiry: float | None = Query(
+        default=None,
+        ge=0.0,
+        description="Optional days-to-expiry override (defaults to nearest active NSE expiry)",
+    ),
     db: Session = Depends(get_db),
 ) -> IngestChainResponse:
     """Ingest live NSE/yfinance option chain for ``symbol`` into SQL."""
