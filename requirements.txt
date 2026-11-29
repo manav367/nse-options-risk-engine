@@ -1,0 +1,10 @@
+fastapi
+uvicorn[standard]
+numpy
+pandas
+scipy
+sqlalchemy
+pydantic
+nsepython
+pytest
+httpx
