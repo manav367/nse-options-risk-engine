@@ -6,12 +6,13 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Response
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy.orm import Session
 
 from app import __version__
-from app.data_ingestor import ingest_nse_option_chain
+from app.data_ingestor import fetch_yfinance_market_context, ingest_nse_option_chain
 from app.database import get_db, get_pcr_and_max_oi_analytics, init_db
 from app.quant_math import (
     DEFAULT_RISK_FREE_RATE,
@@ -42,10 +43,18 @@ app = FastAPI(
     title="NSE Options Risk Engine",
     description=(
         "Production-grade Black-Scholes-Merton pricing, Delta-Gamma VaR, "
-        "NSE option chain ETL, and PCR/Max-OI analytics."
+        "Yahoo Finance + NSE option chain ETL, and PCR/Max-OI analytics."
     ),
     version=__version__,
     lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
 
@@ -54,6 +63,16 @@ class HealthResponse(BaseModel):
 
     status: str = "healthy"
     version: str
+
+
+class MarketSpotResponse(BaseModel):
+    """Live underlying index spot price and 30-day annualized realized volatility."""
+
+    symbol: str
+    ticker: str
+    spot_price: float
+    realized_vol: float
+    yfinance_live: bool
 
 
 class GreeksPricingRequest(BaseModel):
@@ -153,24 +172,44 @@ class IngestChainResponse(BaseModel):
     """ETL summary returned after option chain ingestion and SQL persistence."""
 
     symbol: str
-    source: str
-    spot_price: float
-    days_to_expiry: float
+    rows_inserted: int
     contracts_ingested: int
+    spot_price: float
+    realized_vol: float
+    data_source: str
+    source: str
+    days_to_expiry: float
     captured_at: str
 
 
+class StrikeOIBreakdown(BaseModel):
+    """Per-strike Call and Put Open Interest, LTP, IV, and Delta breakdown."""
+
+    strike: float
+    call_oi: int
+    put_oi: int
+    call_ltp: float = 0.0
+    put_ltp: float = 0.0
+    call_iv: float = 0.0
+    put_iv: float = 0.0
+    call_delta: float = 0.0
+    put_delta: float = 0.0
+
+
 class ChainAnalyticsResponse(BaseModel):
-    """PCR and Max-OI support/resistance analytics for the latest ingested batch."""
+    """PCR, Max-OI support/resistance, and strike-level OI breakdown for the latest batch."""
 
     symbol: str
     spot_price: float
+    realized_vol: float
+    data_source: str
     total_put_oi: int
     total_call_oi: int
     pcr_oi: float
     max_call_oi_strike: float | None
     max_put_oi_strike: float | None
     captured_at: str
+    strikes_oi: list[StrikeOIBreakdown] = Field(default_factory=list)
 
 
 @app.get("/", include_in_schema=False)
@@ -190,6 +229,16 @@ def favicon() -> Response:
 def health_check() -> HealthResponse:
     """Liveness and readiness probe."""
     return HealthResponse(status="healthy", version=__version__)
+
+
+@app.get("/market/spot/{symbol}", response_model=MarketSpotResponse, tags=["Market"])
+def get_market_spot(symbol: str) -> MarketSpotResponse:
+    """Return live underlying index spot price and 30-day realized volatility via yfinance."""
+    clean_symbol = symbol.strip().upper()
+    if not clean_symbol:
+        raise HTTPException(status_code=400, detail="Symbol cannot be empty.")
+    ctx = fetch_yfinance_market_context(clean_symbol)
+    return MarketSpotResponse(**ctx)
 
 
 @app.post("/pricing/greeks", response_model=GreeksPricingResponse, tags=["Pricing"])
@@ -260,7 +309,7 @@ def ingest_symbol_option_chain(
     days_to_expiry: float = Query(default=7.0, ge=0.0, description="Calendar days to expiry"),
     db: Session = Depends(get_db),
 ) -> IngestChainResponse:
-    """Ingest live NSE option chain (or calibrated fallback) for ``symbol`` into SQL."""
+    """Ingest live NSE/yfinance option chain for ``symbol`` into SQL."""
     clean_symbol = symbol.strip().upper()
     if not clean_symbol:
         raise HTTPException(status_code=400, detail="Symbol cannot be empty.")
@@ -278,7 +327,7 @@ def get_symbol_analytics(
     symbol: str,
     db: Session = Depends(get_db),
 ) -> ChainAnalyticsResponse:
-    """Return latest PCR and Max-OI support/resistance analytics for ``symbol``."""
+    """Return latest PCR, Max-OI support/resistance, and strike-level OI breakdown for ``symbol``."""
     clean_symbol = symbol.strip().upper()
     analytics = get_pcr_and_max_oi_analytics(symbol=clean_symbol, db=db)
     if analytics["captured_at"] is None or analytics["spot_price"] is None:

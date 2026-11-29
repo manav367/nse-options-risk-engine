@@ -1,4 +1,4 @@
-"""NSE option chain ETL pipeline with BSM Greeks enrichment and calibrated skew fallback."""
+"""NSE option chain ETL pipeline with Yahoo Finance live spot/volatility and BSM Greeks enrichment."""
 
 from __future__ import annotations
 
@@ -7,7 +7,9 @@ import math
 from datetime import datetime, timezone
 from typing import Any
 
+import numpy as np
 import pandas as pd
+import yfinance as yf
 from sqlalchemy.orm import Session
 
 from app.database import OptionChainSnapshot, SessionLocal, init_db
@@ -26,9 +28,93 @@ except ImportError:  # pragma: no cover
 
 logger = logging.getLogger(__name__)
 
-STRIKE_WINDOW_POINTS: float = 800.0
-FALLBACK_SPOT_PRICE: float = 24200.0
-FALLBACK_STRIKE_STEP: int = 50
+YFINANCE_TICKER_MAP: dict[str, str] = {
+    "NIFTY": "^NSEI",
+    "BANKNIFTY": "^NSEBANK",
+}
+
+FALLBACK_MARKET_CONTEXT: dict[str, tuple[float, float]] = {
+    "NIFTY": (24200.0, 0.145),
+    "BANKNIFTY": (52000.0, 0.160),
+}
+
+SYMBOL_CHAIN_SPECS: dict[str, tuple[int, float, int]] = {
+    # symbol: (strike_step, strike_window_points, lot_size)
+    "NIFTY": (50, 800.0, 65),
+    "BANKNIFTY": (100, 1500.0, 30),
+}
+
+
+def _get_chain_spec(symbol: str) -> tuple[int, float, int]:
+    """Return (strike_step, strike_window, lot_size) for the given NSE index symbol."""
+    return SYMBOL_CHAIN_SPECS.get(symbol.strip().upper(), (50, 800.0, 65))
+
+
+def fetch_yfinance_market_context(symbol: str = "NIFTY") -> dict[str, Any]:
+    """Fetch latest underlying spot price and 30-day annualized realized volatility via ``yfinance``.
+
+    Maps ``"NIFTY"`` -> ``"^NSEI"`` and ``"BANKNIFTY"`` -> ``"^NSEBANK"``, pulls 1 month of
+    daily bars (``period="1mo"``, ``interval="1d"``), extracts the latest ``Close`` price,
+    and computes annualized realized volatility ``std(log_returns) * sqrt(252)``. Safely
+    falls back to calibrated defaults (``24200.0`` for NIFTY, ``52000.0`` for BANKNIFTY)
+    if offline or unavailable.
+    """
+    clean_symbol = symbol.strip().upper()
+    ticker_symbol = YFINANCE_TICKER_MAP.get(clean_symbol, f"{clean_symbol}.NS")
+    default_spot, default_vol = FALLBACK_MARKET_CONTEXT.get(clean_symbol, (24200.0, 0.145))
+
+    try:
+        ticker = yf.Ticker(ticker_symbol)
+        try:
+            hist = ticker.history(period="1mo", interval="1d", multi_level_index=False)
+        except TypeError:
+            hist = ticker.history(period="1mo", interval="1d")
+
+        if hist is None or hist.empty:
+            raise ValueError(f"Empty history returned by yfinance for {ticker_symbol}.")
+
+        if isinstance(hist.columns, pd.MultiIndex):
+            hist = hist.copy()
+            hist.columns = hist.columns.get_level_values(0)
+
+        if "Close" not in hist.columns:
+            raise ValueError(f"'Close' column missing in yfinance data for {ticker_symbol}.")
+
+        closes = pd.to_numeric(hist["Close"], errors="coerce").dropna()
+        if closes.empty or float(closes.iloc[-1]) <= 0.0:
+            raise ValueError(f"No valid positive Close prices for {ticker_symbol}.")
+
+        spot_price = round(float(closes.iloc[-1]), 2)
+
+        realized_vol = default_vol
+        if len(closes) >= 3:
+            log_returns = np.log(closes / closes.shift(1)).dropna()
+            if len(log_returns) >= 2:
+                raw_vol = float(log_returns.std(ddof=1) * math.sqrt(252.0))
+                if math.isfinite(raw_vol) and raw_vol > 0.0:
+                    realized_vol = min(max(raw_vol, 0.06), 1.50)
+
+        return {
+            "symbol": clean_symbol,
+            "ticker": ticker_symbol,
+            "spot_price": spot_price,
+            "realized_vol": round(realized_vol, 4),
+            "yfinance_live": True,
+        }
+    except Exception as exc:
+        logger.warning(
+            "yfinance market context fallback triggered for %s (%s): %s",
+            clean_symbol,
+            ticker_symbol,
+            exc,
+        )
+        return {
+            "symbol": clean_symbol,
+            "ticker": ticker_symbol,
+            "spot_price": default_spot,
+            "realized_vol": round(default_vol, 4),
+            "yfinance_live": False,
+        }
 
 
 def fetch_option_chain(symbol: str = "NIFTY") -> dict[str, Any]:
@@ -75,7 +161,8 @@ def normalize_option_chain(payload: dict[str, Any]) -> pd.DataFrame:
 
 def _extract_live_contracts(
     payload: dict[str, Any],
-    strike_window: float = STRIKE_WINDOW_POINTS,
+    strike_window: float,
+    fallback_spot: float,
 ) -> tuple[float, list[dict[str, Any]]]:
     """Extract spot price and +/- strike_window contracts for the nearest expiry."""
     records = payload.get("records")
@@ -83,9 +170,7 @@ def _extract_live_contracts(
         raise ValueError("Missing 'records' dictionary in NSE payload.")
 
     raw_spot = records.get("underlyingValue")
-    if raw_spot is None or float(raw_spot) <= 0.0:
-        raise ValueError(f"Invalid underlying spot value: {raw_spot}")
-    spot = float(raw_spot)
+    spot = float(raw_spot) if raw_spot is not None and float(raw_spot) > 0.0 else fallback_spot
 
     expiry_dates = records.get("expiryDates") or []
     nearest_expiry = expiry_dates[0] if expiry_dates else None
@@ -125,45 +210,61 @@ def _extract_live_contracts(
     if not contracts:
         raise ValueError("No option contracts found within strike window from live NSE payload.")
 
-    return spot, contracts
+    return round(spot, 2), contracts
 
 
 def _generate_calibrated_skew_chain(
     days_to_expiry: float,
-    spot: float = FALLBACK_SPOT_PRICE,
-    strike_window: float = STRIKE_WINDOW_POINTS,
-    strike_step: int = FALLBACK_STRIKE_STEP,
+    spot: float,
+    realized_vol: float,
+    strike_step: int,
+    strike_window: float,
+    lot_size: int,
 ) -> tuple[float, list[dict[str, Any]]]:
-    """Generate a calibrated equity-index volatility-skew option chain around ``24200.0``.
+    """Generate a calibrated volatility-skew option chain centered around ``spot``.
 
-    Models negative downside put skew and convex wing curvature typical of NSE NIFTY
-    index options, alongside realistic Open Interest concentrations at key round-number
-    support (``24000 PE``) and resistance (``24500 CE``) strikes.
+    Uses NSE index strike intervals (``50`` for NIFTY within ``+/- 800`` pts; ``100`` for
+    BANKNIFTY within ``+/- 1500`` pts), anchors ATM volatility to ``realized_vol``, and
+    places institutional Call resistance and Put support OI walls around ``spot``.
     """
     time_to_expiry = max(float(days_to_expiry), 0.0) / 365.0
-    min_strike = int(round(spot - strike_window))
-    max_strike = int(round(spot + strike_window))
+    first_strike = int(math.ceil((spot - strike_window) / strike_step)) * strike_step
+    last_strike = int(math.floor((spot + strike_window) / strike_step)) * strike_step
 
-    atm_vol = 0.145
+    atm_vol = min(max(float(realized_vol), 0.08), 0.80)
     skew_slope = 1.10
     smile_curvature = 8.0
 
+    # Institutional round-number OI centers dynamically anchored above/below live spot
+    round_anchor = strike_step * 10  # 500 for NIFTY, 1000 for BANKNIFTY
+    call_center = float(int(round((spot + strike_step * 6) / round_anchor)) * round_anchor)
+    if call_center <= spot:
+        call_center += float(strike_step * 5)
+    put_center = float(int(round((spot - strike_step * 4) / round_anchor)) * round_anchor)
+    if put_center >= spot:
+        put_center -= float(strike_step * 5)
+
+    oi_dispersion = float(strike_step * 5)  # 250 pts for NIFTY, 500 pts for BANKNIFTY
+
     contracts: list[dict[str, Any]] = []
-    for strike_int in range(min_strike, max_strike + 1, strike_step):
+    for strike_int in range(first_strike, last_strike + 1, strike_step):
         strike = float(strike_int)
         moneyness = (strike - spot) / spot
         skew_iv = min(
-            max(atm_vol - skew_slope * moneyness + smile_curvature * (moneyness**2), 0.08),
-            0.50,
+            max(atm_vol - skew_slope * moneyness + smile_curvature * (moneyness**2), 0.06),
+            1.20,
         )
 
-        # Bell-shaped OI profile centered near 24500 for Calls (resistance) and 24000 for Puts (support)
-        call_dist = (strike - 24500.0) / 250.0
-        put_dist = (strike - 24000.0) / 250.0
-        round_bonus = 1.35 if strike_int % 500 == 0 else (1.15 if strike_int % 100 == 0 else 1.0)
+        call_dist = (strike - call_center) / oi_dispersion
+        put_dist = (strike - put_center) / oi_dispersion
+        round_bonus = (
+            1.35
+            if strike_int % round_anchor == 0
+            else (1.15 if strike_int % (strike_step * 2) == 0 else 1.0)
+        )
 
-        call_oi = int(round(95_000 * math.exp(-0.5 * call_dist * call_dist) * round_bonus)) * 65
-        put_oi = int(round(108_000 * math.exp(-0.5 * put_dist * put_dist) * round_bonus)) * 65
+        call_oi = int(round(95_000 * math.exp(-0.5 * call_dist * call_dist) * round_bonus)) * lot_size
+        put_oi = int(round(108_000 * math.exp(-0.5 * put_dist * put_dist) * round_bonus)) * lot_size
 
         for opt_type, oi in (("CE", call_oi), ("PE", put_oi)):
             opt_lit: OptionType = "CE" if opt_type == "CE" else "PE"
@@ -181,12 +282,12 @@ def _generate_calibrated_skew_chain(
                     "strike_price": strike,
                     "option_type": opt_lit,
                     "ltp": round(ltp, 2),
-                    "open_interest": max(oi, 65),
+                    "open_interest": max(oi, lot_size),
                     "raw_iv": skew_iv * 100.0,
                 }
             )
 
-    return spot, contracts
+    return round(spot, 2), contracts
 
 
 def ingest_nse_option_chain(
@@ -194,20 +295,13 @@ def ingest_nse_option_chain(
     days_to_expiry: int | float = 7,
     db: Session | None = None,
 ) -> dict[str, Any]:
-    """Fetch/fallback NSE option chain, enrich with IV & Greeks, and persist to SQL.
+    """Fetch live ``yfinance`` spot/vol + NSE chain (or calibrated skew chain) and persist to SQL.
 
-    Attempts live ingestion via ``nsepython.nse_optionchain_scrapper`` filtered to
-    strikes within ``+/- 800`` points of spot. Automatically falls back to a calibrated
-    volatility-skew option chain centered at ``24200.0`` if NSE blocks, rate-limits,
-    or fails offline/in CI.
-
-    Args:
-        symbol: NSE index symbol (default ``"NIFTY"``).
-        days_to_expiry: Calendar days to expiry used for BSM IV and Greeks enrichment.
-        db: Optional SQLAlchemy ``Session``. Creates and commits a standalone session if omitted.
-
-    Returns:
-        JSON-serializable ingestion summary dictionary.
+    1. Fetches real ``spot_price`` and 30-day ``realized_vol`` via ``fetch_yfinance_market_context``.
+    2. Attempts live NSE option chain scraping via ``nsepython``; if unavailable or off-market,
+       generates a calibrated volatility-skew chain centered around the ``yfinance`` ``spot_price``
+       (``50``-pt strikes within ``+/- 800`` for NIFTY; ``100``-pt strikes within ``+/- 1500`` for BANKNIFTY).
+    3. Enriches every contract with BSM implied volatility and analytical Greeks and stores to SQL.
     """
     if days_to_expiry < 0:
         raise ValueError(f"days_to_expiry cannot be negative, got {days_to_expiry}.")
@@ -216,24 +310,38 @@ def ingest_nse_option_chain(
     if not clean_symbol:
         raise ValueError("symbol must be a non-empty string.")
 
+    market_ctx = fetch_yfinance_market_context(clean_symbol)
+    yf_spot = float(market_ctx["spot_price"])
+    realized_vol = float(market_ctx["realized_vol"])
+    strike_step, strike_window, lot_size = _get_chain_spec(clean_symbol)
+
     time_to_expiry = float(days_to_expiry) / 365.0
 
     try:
         payload = fetch_option_chain(clean_symbol)
-        spot, raw_contracts = _extract_live_contracts(payload, strike_window=STRIKE_WINDOW_POINTS)
-        source = "nse_live"
+        spot, raw_contracts = _extract_live_contracts(
+            payload,
+            strike_window=strike_window,
+            fallback_spot=yf_spot,
+        )
+        source_label = "NSE LIVE + YFINANCE"
     except Exception as exc:
         logger.warning(
-            "Live NSE fetch failed for %s (%s); generating calibrated volatility-skew fallback chain.",
+            "Live NSE option chain unavailable for %s (%s); building calibrated skew chain around spot=%.2f (vol=%.4f).",
             clean_symbol,
             exc,
+            yf_spot,
+            realized_vol,
         )
         spot, raw_contracts = _generate_calibrated_skew_chain(
             days_to_expiry=float(days_to_expiry),
-            spot=FALLBACK_SPOT_PRICE,
-            strike_window=STRIKE_WINDOW_POINTS,
+            spot=yf_spot,
+            realized_vol=realized_vol,
+            strike_step=strike_step,
+            strike_window=strike_window,
+            lot_size=lot_size,
         )
-        source = "fallback_calibrated_skew"
+        source_label = "YFINANCE SPOT + SKEW"
 
     batch_timestamp = datetime.now(timezone.utc)
     snapshots: list[OptionChainSnapshot] = []
@@ -255,6 +363,8 @@ def ingest_nse_option_chain(
         )
         if solved_iv <= 0.0 and raw_iv_pct > 0.0:
             solved_iv = raw_iv_pct / 100.0 if raw_iv_pct > 1.0 else raw_iv_pct
+        if solved_iv <= 0.0:
+            solved_iv = realized_vol
 
         greeks = calculate_greeks(
             S=spot,
@@ -276,6 +386,8 @@ def ingest_nse_option_chain(
                 implied_volatility=solved_iv,
                 delta=greeks["delta"],
                 gamma=greeks["gamma"],
+                realized_vol=round(realized_vol, 4),
+                data_source=source_label,
                 captured_at=batch_timestamp,
             )
         )
@@ -300,9 +412,12 @@ def ingest_nse_option_chain(
 
     return {
         "symbol": clean_symbol,
-        "source": source,
-        "spot_price": float(spot),
-        "days_to_expiry": float(days_to_expiry),
+        "rows_inserted": len(snapshots),
         "contracts_ingested": len(snapshots),
+        "spot_price": round(float(spot), 2),
+        "realized_vol": round(realized_vol, 4),
+        "data_source": source_label,
+        "source": source_label,
+        "days_to_expiry": float(days_to_expiry),
         "captured_at": batch_timestamp.isoformat(),
     }

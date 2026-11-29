@@ -6,5 +6,6 @@ scipy
 sqlalchemy
 pydantic
 nsepython
+yfinance
 pytest
 httpx

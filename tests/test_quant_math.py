@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Generator
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -252,13 +253,26 @@ def test_fastapi_full_pipeline_integration(isolated_client: TestClient) -> None:
     assert var_body["gamma"] < 0.0
     assert var_body["delta_gamma_var_inr"] > var_body["delta_normal_var_inr"]
 
-    # 4. POST /etl/ingest/NIFTY
-    ingest_res = isolated_client.post("/etl/ingest/NIFTY")
+    # 4. POST /etl/ingest/NIFTY (mocked yfinance + fallback skew so CI is fast & deterministic)
+    mock_yf = {
+        "symbol": "NIFTY",
+        "ticker": "^NSEI",
+        "spot_price": 24650.0,
+        "realized_vol": 0.1420,
+        "yfinance_live": True,
+    }
+    with (
+        patch("app.data_ingestor.fetch_yfinance_market_context", return_value=mock_yf),
+        patch("app.data_ingestor.fetch_option_chain", side_effect=ConnectionError("Offline")),
+    ):
+        ingest_res = isolated_client.post("/etl/ingest/NIFTY")
     assert ingest_res.status_code == 200
     ingest_body = ingest_res.json()
     assert ingest_body["symbol"] == "NIFTY"
-    assert ingest_body["contracts_ingested"] > 0
-    assert ingest_body["spot_price"] > 0.0
+    assert ingest_body["rows_inserted"] > 0
+    assert ingest_body["spot_price"] == 24650.0
+    assert ingest_body["realized_vol"] == 0.1420
+    assert ingest_body["data_source"] == "YFINANCE SPOT + SKEW"
 
     # 5. GET /analytics/NIFTY
     analytics_res = isolated_client.get("/analytics/NIFTY")
