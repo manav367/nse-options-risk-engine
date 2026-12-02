@@ -1,11 +1,15 @@
-"""FastAPI entrypoint and HTTP routes for the NSE Options Risk Engine."""
+"""FastAPI entrypoint and Dual-Loop Low-Latency Streaming for the 6-Index F&O Risk Engine."""
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+import logging
+import os
+from typing import Any, Literal
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Response
+from fastapi import Depends, FastAPI, HTTPException, Query, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
@@ -13,41 +17,146 @@ from sqlalchemy.orm import Session
 
 from app import __version__
 from app.data_ingestor import (
+    fetch_fast_spot,
+    fetch_intraday_candles,
     fetch_live_spot_tick,
     fetch_yfinance_market_context,
     ingest_nse_option_chain,
+    market_stream_manager,
 )
-from app.database import get_db, get_pcr_and_max_oi_analytics, init_db
+from app.database import (
+    get_db,
+    get_pcr_and_max_oi_analytics,
+    init_db,
+    is_analytics_snapshot_stale,
+    is_market_open_ist,
+    purge_all_snapshots,
+)
+from app.index_config import INDEX_CONFIGS, SUPPORTED_INDEX_SYMBOLS, get_index_metadata_payload
 from app.quant_math import (
-    DEFAULT_RISK_FREE_RATE,
     OptionType,
+    calculate_black76_greeks,
     calculate_greeks,
     implied_volatility,
+    solve_black76_iv,
 )
 from app.risk_engine import (
     DEFAULT_ANNUAL_VOL,
     DEFAULT_CONFIDENCE_LEVEL,
+    RBI_REPO_RATE,
     OptionPosition,
     PortfolioRiskSummary,
+    calculate_strategy_payoff_and_risk,
     evaluate_portfolio_risk,
 )
+
+logger = logging.getLogger(__name__)
+
+# Single non-blocking 4-second live exchange sync task per active symbol (zero competing loops)
+_active_ws_clients: dict[str, int] = {sym: 0 for sym in SUPPORTED_INDEX_SYMBOLS}
+_active_ws_expiries: dict[str, dict[str, int]] = {sym: {} for sym in SUPPORTED_INDEX_SYMBOLS}
+_chain_loop_tasks: dict[str, asyncio.Task[None]] = {}
+_warmup_task: asyncio.Task[None] | None = None
+
+
+async def _option_chain_loop(symbol: str) -> None:
+    """Single 4-second non-blocking exchange sync per active symbol; snaps 250ms micro-ticks to live NSE/BSE prints."""
+    try:
+        while _active_ws_clients.get(symbol, 0) > 0:
+            try:
+                if not is_market_open_ist():
+                    await asyncio.sleep(10.0)
+                    continue
+                await asyncio.sleep(4.0)
+                if _active_ws_clients.get(symbol, 0) <= 0 or not is_market_open_ist():
+                    continue
+                exp_map = dict(_active_ws_expiries.get(symbol) or {})
+                target_expiries = [exp_k for exp_k, cnt in exp_map.items() if cnt > 0] or [""]
+                for exp_k in target_expiries:
+                    try:
+                        await asyncio.to_thread(
+                            market_stream_manager.refresh_live_chain_state_sync,
+                            symbol,
+                            exp_k or None,
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.warning(
+                            "4.0s option chain sync error for %s (%s) (recovering): %s",
+                            symbol,
+                            exp_k or "nearest",
+                            exc,
+                        )
+            except asyncio.CancelledError:
+                raise
+            except Exception as outer_exc:
+                logger.warning("4.0s option chain outer loop error for %s: %s", symbol, outer_exc)
+                await asyncio.sleep(4.0)
+    except asyncio.CancelledError:
+        return
+
+
+def _start_symbol_dual_loops(symbol: str) -> None:
+    """Ensure the single 4-second exchange option-chain sync task is running for ``symbol``."""
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        return
+    chain_task = _chain_loop_tasks.get(symbol)
+    if chain_task is None or chain_task.done():
+        _chain_loop_tasks[symbol] = asyncio.create_task(_option_chain_loop(symbol))
+
+
+def _stop_symbol_dual_loops_if_idle(symbol: str) -> None:
+    """Cancel background sync task when the last WebSocket subscriber for ``symbol`` disconnects."""
+    if _active_ws_clients.get(symbol, 0) > 0:
+        return
+    task = _chain_loop_tasks.pop(symbol, None)
+    if task is not None and not task.done():
+        task.cancel()
+
+
+async def _initial_startup_warmup() -> None:
+    """Pre-warm all 6 NSE & BSE indices in memory without blocking SQLite or event loop."""
+    for sym in SUPPORTED_INDEX_SYMBOLS:
+        try:
+            await asyncio.to_thread(market_stream_manager.refresh_live_chain_state_sync, sym, None)
+        except Exception:
+            try:
+                await asyncio.to_thread(market_stream_manager.ingest_and_sync_sync, sym, None)
+            except Exception as exc:
+                logger.debug("Initial warmup skipped for %s: %s", sym, exc)
+        await asyncio.sleep(0.35)
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    """Initialize SQLite/SQLAlchemy schema on application startup."""
+    """Initialize SQLite schema, purge stale cache, start GrowwFeed, and pre-warm all 6 indices."""
+    global _warmup_task
     init_db()
-    yield
+    if not os.getenv("PYTEST_CURRENT_TEST"):
+        purge_all_snapshots()
+    market_stream_manager.start_groww_feed_if_configured()
+    if not os.getenv("PYTEST_CURRENT_TEST"):
+        _warmup_task = asyncio.create_task(_initial_startup_warmup())
+    try:
+        yield
+    finally:
+        if _warmup_task is not None and not _warmup_task.done():
+            _warmup_task.cancel()
+        for sym in list(SUPPORTED_INDEX_SYMBOLS):
+            _active_ws_clients[sym] = 0
+            _stop_symbol_dual_loops_if_idle(sym)
+        market_stream_manager.stop_groww_feed()
 
 
 # Ensure schema exists even if TestClient is instantiated without a lifespan context block
 init_db()
 
 app = FastAPI(
-    title="NSE Options Risk Engine",
+    title="Indian F&O Options Risk Terminal API",
     description=(
-        "Production-grade Black-Scholes-Merton pricing, Delta-Gamma VaR, "
-        "Yahoo Finance + NSE option chain ETL, and PCR/Max-OI analytics."
+        "Low-latency Black-Scholes-Merton pricing, Delta-Gamma VaR, "
+        "NSE + BSE + GrowwFeed live option chain ETL, and 250ms WebSocket streaming."
     ),
     version=__version__,
     lifespan=lifespan,
@@ -62,6 +171,18 @@ app.add_middleware(
 )
 
 
+def _validate_symbol_or_400(symbol: str) -> str:
+    """Validate index symbol against INDEX_CONFIGS or raise HTTP 400."""
+    clean = symbol.strip().upper()
+    if not clean or clean not in INDEX_CONFIGS:
+        supported = ", ".join(SUPPORTED_INDEX_SYMBOLS)
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported index symbol '{symbol}'. Supported indices: {supported}.",
+        )
+    return clean
+
+
 class HealthResponse(BaseModel):
     """Service liveness and database readiness status."""
 
@@ -69,12 +190,32 @@ class HealthResponse(BaseModel):
     version: str
 
 
+class IndexMetadataResponse(BaseModel):
+    """2026 contract specification and market-data metadata for a supported Indian F&O index."""
+
+    symbol: str
+    exchange: str
+    display_name: str
+    lot_size: int
+    strike_step: int
+    chart_window: int
+    yf_ticker: str
+    fallback_spot: float
+
+
 class MarketSpotResponse(BaseModel):
     """Live underlying index spot price and 30-day annualized realized volatility."""
 
     symbol: str
+    exchange: str
+    display_name: str
+    lot_size: int
+    strike_step: int
     ticker: str
     spot_price: float
+    previous_close: float | None = None
+    day_high: float | None = None
+    day_low: float | None = None
     realized_vol: float
     yfinance_live: bool
 
@@ -83,7 +224,12 @@ class LiveTickResponse(BaseModel):
     """Fast live spot tick and bracketing strikes for floating Spot Divider rendering."""
 
     symbol: str
+    exchange: str
+    display_name: str
+    lot_size: int
+    strike_step: int
     spot_price: float
+    previous_close: float | None = None
     atm_strike: float
     lower_strike: float
     upper_strike: float
@@ -91,8 +237,27 @@ class LiveTickResponse(BaseModel):
     timestamp: str
 
 
+class CandleBar(BaseModel):
+    """Single OHLCV candlestick bar with integer UTC epoch seconds for Lightweight Charts v5."""
+
+    time: int
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: float = 0.0
+
+
+class IntradayCandlesResponse(BaseModel):
+    """Intraday or daily OHLCV candlestick series for a supported Indian F&O index."""
+
+    symbol: str
+    interval: str
+    candles: list[CandleBar] = Field(default_factory=list)
+
+
 class GreeksPricingRequest(BaseModel):
-    """Request payload for single-contract BSM pricing, Greeks, and optional IV solving."""
+    """Request payload for single-contract Black-76 pricing, Greeks, and optional IV solving."""
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -101,6 +266,12 @@ class GreeksPricingRequest(BaseModel):
         gt=0,
         validation_alias=AliasChoices("spot", "S"),
         description="Underlying index spot price",
+    )
+    synthetic_future: float | None = Field(
+        default=None,
+        gt=0,
+        validation_alias=AliasChoices("synthetic_future", "F"),
+        description="Optional synthetic futures price F = K_atm + C_atm - P_atm (defaults to spot)",
     )
     strike: float = Field(
         ...,
@@ -120,9 +291,13 @@ class GreeksPricingRequest(BaseModel):
         description="Time to expiry in years (alternative to days_to_expiry)",
     )
     risk_free_rate: float = Field(
-        default=DEFAULT_RISK_FREE_RATE,
+        default=RBI_REPO_RATE,
         validation_alias=AliasChoices("risk_free_rate", "r"),
-        description="Annualized risk-free interest rate (RBI T-bill benchmark = 0.068)",
+        description="Annualized risk-free interest rate (RBI repo benchmark = 0.055)",
+    )
+    pricing_model: Literal["black76", "bsm"] = Field(
+        default="black76",
+        description="'black76' (Synthetic Forward F) or 'bsm' (Spot S + RBI repo rate r)",
     )
     volatility: float | None = Field(
         default=None,
@@ -166,10 +341,19 @@ class PortfolioLegInput(BaseModel):
 
     strike: float = Field(..., gt=0, description="Option strike price")
     days_to_expiry: float = Field(..., ge=0, description="Calendar days to expiry")
+    time_to_expiry: float | None = Field(
+        default=None,
+        ge=0,
+        description="Optional exact time to expiry in years (Asia/Kolkata)",
+    )
+    expiry_date: str | None = Field(
+        default=None,
+        description="Optional active expiry date string (e.g. 08-Dec-2026)",
+    )
     option_type: OptionType = Field(..., description="'CE' for Call or 'PE' for Put")
     quantity: int | float = Field(
         ...,
-        description="Signed unit quantity (+ long, - short; NIFTY=65, BANKNIFTY=30)",
+        description="Signed unit quantity (+ long, - short; calibrated to INDEX_CONFIGS lot_size)",
     )
     iv: float | None = Field(default=None, ge=0, description="Optional leg implied volatility")
 
@@ -178,53 +362,156 @@ class PortfolioVaRRequest(BaseModel):
     """Request payload for multi-leg portfolio Greeks and 1-day Delta-Normal / Delta-Gamma VaR."""
 
     spot: float = Field(..., gt=0, description="Current underlying index spot price")
+    synthetic_future: float | None = Field(
+        default=None,
+        gt=0,
+        description="Optional synthetic futures price F = K_atm + C_atm - P_atm (defaults to spot)",
+    )
     positions: list[PortfolioLegInput] = Field(..., description="Option portfolio legs")
-    risk_free_rate: float = Field(default=DEFAULT_RISK_FREE_RATE)
+    risk_free_rate: float = Field(default=RBI_REPO_RATE)
     annual_vol: float = Field(default=DEFAULT_ANNUAL_VOL, ge=0)
     confidence_level: float = Field(default=DEFAULT_CONFIDENCE_LEVEL, gt=0, lt=1)
+
+
+class StrategyLegInput(BaseModel):
+    """Single option leg input for unified strategy payoff, live MTM P&L, SEBI margin, & stress matrix."""
+
+    strike: float = Field(..., gt=0, description="Option strike price")
+    option_type: OptionType = Field(..., description="'CE' for Call or 'PE' for Put")
+    signed_qty: float | None = Field(
+        default=None,
+        description="Signed unit quantity (+ buy, - sell)",
+    )
+    quantity: float | None = Field(
+        default=None,
+        description="Backward-compatible alias for signed_qty",
+    )
+    entry_price: float | None = Field(
+        default=None,
+        ge=0,
+        description="Executed or simulated entry premium per unit (INR)",
+    )
+    live_ltp: float | None = Field(
+        default=None,
+        ge=0,
+        description="Current live market LTP per unit (INR)",
+    )
+    iv: float | None = Field(
+        default=None,
+        ge=0,
+        description="Optional per-strike Black-76 implied volatility (decimal)",
+    )
+    days_to_expiry: float | None = Field(default=None, ge=0)
+    time_to_expiry: float | None = Field(default=None, ge=0)
+    expiry_date: str | None = Field(default=None)
+
+
+class StrategyPayoffRequest(BaseModel):
+    """Request payload for unified Black-76 multi-leg payoff, MTM P&L, SEBI margin, VaR, & stress grid."""
+
+    spot: float = Field(..., gt=0, description="Underlying index spot price")
+    forward: float | None = Field(
+        default=None,
+        gt=0,
+        description="Synthetic futures price F = K_atm + C_atm - P_atm (defaults to spot)",
+    )
+    T: float | None = Field(
+        default=None,
+        ge=0,
+        validation_alias=AliasChoices("T", "time_to_expiry"),
+        description="Time to expiry in years anchored to 15:30:00 IST on expiry day",
+    )
+    expiry_date: str | None = Field(default=None)
+    is_expiry_day: bool | None = Field(default=None)
+    confidence_level: float = Field(default=DEFAULT_CONFIDENCE_LEVEL, gt=0, lt=1)
+    daily_vol: float | None = Field(default=None, ge=0)
+    annual_vol: float = Field(default=DEFAULT_ANNUAL_VOL, ge=0)
+    legs: list[StrategyLegInput] = Field(default_factory=list)
 
 
 class IngestChainResponse(BaseModel):
     """ETL summary returned after option chain ingestion and SQL persistence."""
 
     symbol: str
+    exchange: str
+    display_name: str
+    lot_size: int
+    strike_step: int
     rows_inserted: int
     contracts_ingested: int
     spot_price: float
+    synthetic_future: float = 0.0
+    time_to_expiry_years: float = 0.0
+    previous_close: float
+    spot_change: float
+    spot_change_pct: float
+    is_positive: bool
     atm_strike: float
     lower_strike: float
     upper_strike: float
     expiry_date: str
+    available_expiries: list[str] = Field(default_factory=list)
     realized_vol: float
     data_source: str
     source: str
     days_to_expiry: float
     captured_at: str
+    last_updated_ist: str = ""
 
 
 class StrikeOIBreakdown(BaseModel):
-    """Per-strike Call and Put Open Interest, LTP, IV, Delta, and ITM/OTM flags."""
+    """Per-strike Call and Put OI, OI change, Volume, LTP, LTP % change, IV, all 4 primary Greeks, and ITM flags."""
 
     strike: float
     strike_price: float
     call_ltp: float = 0.0
+    call_ltp_change: float = 0.0
+    call_ltp_chg_pct: float = 0.0
     call_iv: float = 0.0
     call_delta: float = 0.0
+    call_gamma: float = 0.0
+    call_theta: float = 0.0
+    call_vega: float = 0.0
     call_oi: int
+    call_oi_change: int = 0
+    call_oi_chg_pct: float = 0.0
+    call_volume: int = 0
     call_is_itm: bool = False
     put_ltp: float = 0.0
+    put_ltp_change: float = 0.0
+    put_ltp_chg_pct: float = 0.0
     put_iv: float = 0.0
     put_delta: float = 0.0
+    put_gamma: float = 0.0
+    put_theta: float = 0.0
+    put_vega: float = 0.0
     put_oi: int
+    put_oi_change: int = 0
+    put_oi_chg_pct: float = 0.0
+    put_volume: int = 0
     put_is_itm: bool = False
 
 
 class ChainAnalyticsResponse(BaseModel):
-    """PCR, Max-OI support/resistance, spot bracket, and strike-level OI breakdown."""
+    """PCR, Max-OI support/resistance, intraday OI change, Buyer Theta & ATM IV, and strike breakdown."""
 
     symbol: str
+    exchange: str
+    display_name: str
+    lot_size: int
+    strike_step: int
+    market_status: str = "CLOSED"
     expiry_date: str
+    available_expiries: list[str] = Field(default_factory=list)
     spot_price: float
+    synthetic_future: float = 0.0
+    time_to_expiry_years: float = 0.0
+    previous_close: float
+    day_high: float | None = None
+    day_low: float | None = None
+    spot_change: float
+    spot_change_pct: float
+    is_positive: bool
     atm_strike: float | None = None
     lower_strike: float | None = None
     upper_strike: float | None = None
@@ -233,10 +520,18 @@ class ChainAnalyticsResponse(BaseModel):
     data_source: str
     total_put_oi: int
     total_call_oi: int
+    total_put_oi_change: int = 0
+    total_call_oi_change: int = 0
+    oi_buildup_signal: str = "BALANCED OI FLOW"
+    atm_iv: float = 0.0
+    atm_call_theta_lot: float = 0.0
+    atm_put_theta_lot: float = 0.0
+    buyer_regime: str = "MODERATE IV"
     pcr_oi: float
     max_call_oi_strike: float | None
     max_put_oi_strike: float | None
     captured_at: str
+    last_updated_ist: str = ""
     strikes_oi: list[StrikeOIBreakdown] = Field(default_factory=list)
 
 
@@ -259,57 +554,115 @@ def health_check() -> HealthResponse:
     return HealthResponse(status="healthy", version=__version__)
 
 
+@app.get("/indices", response_model=list[IndexMetadataResponse], tags=["Market"])
+def list_supported_indices() -> list[IndexMetadataResponse]:
+    """Return all 6 supported NSE & BSE index contract specifications for UI dropdown sync."""
+    return [
+        IndexMetadataResponse(**get_index_metadata_payload(sym))
+        for sym in SUPPORTED_INDEX_SYMBOLS
+    ]
+
+
 @app.get("/market/spot/{symbol}", response_model=MarketSpotResponse, tags=["Market"])
-def get_market_spot(symbol: str) -> MarketSpotResponse:
+async def get_market_spot(symbol: str) -> MarketSpotResponse:
     """Return live underlying index spot price and 30-day realized volatility via yfinance."""
-    clean_symbol = symbol.strip().upper()
-    if not clean_symbol:
-        raise HTTPException(status_code=400, detail="Symbol cannot be empty.")
-    ctx = fetch_yfinance_market_context(clean_symbol)
+    clean_symbol = _validate_symbol_or_400(symbol)
+    ctx = await asyncio.to_thread(fetch_yfinance_market_context, clean_symbol)
     return MarketSpotResponse(**ctx)
 
 
 @app.get("/market/live-tick/{symbol}", response_model=LiveTickResponse, tags=["Market"])
-def get_live_market_tick(symbol: str) -> LiveTickResponse:
+async def get_live_market_tick(symbol: str) -> LiveTickResponse:
     """Return fast live underlying spot tick and bracketing strikes without rebuilding SQL."""
-    clean_symbol = symbol.strip().upper()
-    if not clean_symbol:
-        raise HTTPException(status_code=400, detail="Symbol cannot be empty.")
-    tick = fetch_live_spot_tick(clean_symbol)
+    clean_symbol = _validate_symbol_or_400(symbol)
+    tick = await asyncio.to_thread(fetch_live_spot_tick, clean_symbol)
     return LiveTickResponse(**tick)
+
+
+@app.get("/candles/{symbol}", response_model=IntradayCandlesResponse, tags=["Market"])
+async def get_symbol_candles(
+    symbol: str,
+    interval: str = Query(
+        default="5m",
+        description="Candle timeframe: '1m', '5m', '15m', or '1d'",
+    ),
+) -> IntradayCandlesResponse:
+    """Return ascending unique OHLCV candlesticks (UTC epoch seconds) for TradingView Lightweight Charts."""
+    clean_symbol = _validate_symbol_or_400(symbol)
+    norm_interval = interval.strip().lower()
+    if norm_interval not in {"1m", "5m", "15m", "1d"}:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported interval '{interval}'. Supported intervals: 1m, 5m, 15m, 1d.",
+        )
+    candles = await asyncio.to_thread(fetch_intraday_candles, clean_symbol, norm_interval)
+    return IntradayCandlesResponse(
+        symbol=clean_symbol,
+        interval=norm_interval,
+        candles=[CandleBar(**c) for c in candles],
+    )
 
 
 @app.post("/pricing/greeks", response_model=GreeksPricingResponse, tags=["Pricing"])
 def price_option_greeks(payload: GreeksPricingRequest) -> GreeksPricingResponse:
-    """Compute BSM theoretical price, analytical Greeks, and implied volatility."""
-    t_years = (
-        float(payload.days_to_expiry) / 365.0
-        if payload.days_to_expiry is not None
-        else float(payload.time_to_expiry or 0.0)
+    """Compute institutional Black-76 (or BSM reference) theoretical price, Greeks, and implied volatility."""
+    forward_price = (
+        float(payload.synthetic_future)
+        if payload.synthetic_future is not None and payload.synthetic_future > 0.0
+        else float(payload.spot)
     )
+    if payload.time_to_expiry is not None and payload.time_to_expiry > 0.0:
+        t_years = float(payload.time_to_expiry)
+    elif payload.days_to_expiry is not None:
+        raw_days = float(payload.days_to_expiry)
+        t_years = (max(raw_days * 86400.0, 60.0) / (365.0 * 86400.0)) if raw_days > 0.0 else 0.0
+    else:
+        t_years = 0.0
 
-    if payload.market_price is not None:
-        solved_iv = implied_volatility(
-            market_price=payload.market_price,
+    if payload.pricing_model == "bsm":
+        if payload.market_price is not None:
+            solved_iv = implied_volatility(
+                market_price=payload.market_price,
+                S=payload.spot,
+                K=payload.strike,
+                T=t_years,
+                r=payload.risk_free_rate,
+                option_type=payload.option_type,
+            )
+            sigma = float(payload.volatility) if payload.volatility is not None else solved_iv
+        else:
+            sigma = float(payload.volatility if payload.volatility is not None else DEFAULT_ANNUAL_VOL)
+            solved_iv = sigma
+        greeks = calculate_greeks(
             S=payload.spot,
             K=payload.strike,
             T=t_years,
             r=payload.risk_free_rate,
+            sigma=sigma,
             option_type=payload.option_type,
         )
-        sigma = payload.volatility if payload.volatility is not None else solved_iv
     else:
-        sigma = float(payload.volatility if payload.volatility is not None else DEFAULT_ANNUAL_VOL)
-        solved_iv = sigma
+        if payload.market_price is not None:
+            solved_iv_opt = solve_black76_iv(
+                market_price=payload.market_price,
+                F=forward_price,
+                K=payload.strike,
+                T=t_years,
+                option_type=payload.option_type,
+            )
+            solved_iv = float(solved_iv_opt) if solved_iv_opt is not None else 0.0
+            sigma = float(payload.volatility) if payload.volatility is not None else solved_iv
+        else:
+            sigma = float(payload.volatility if payload.volatility is not None else DEFAULT_ANNUAL_VOL)
+            solved_iv = sigma
 
-    greeks = calculate_greeks(
-        S=payload.spot,
-        K=payload.strike,
-        T=t_years,
-        r=payload.risk_free_rate,
-        sigma=sigma,
-        option_type=payload.option_type,
-    )
+        greeks = calculate_black76_greeks(
+            F=forward_price,
+            K=payload.strike,
+            T=t_years,
+            sigma=sigma,
+            option_type=payload.option_type,
+        )
 
     return GreeksPricingResponse(
         price=greeks["price"],
@@ -324,7 +677,7 @@ def price_option_greeks(payload: GreeksPricingRequest) -> GreeksPricingResponse:
 
 @app.post("/risk/portfolio-var", response_model=PortfolioRiskSummary, tags=["Risk"])
 def calculate_portfolio_var(payload: PortfolioVaRRequest) -> dict[str, float]:
-    """Evaluate portfolio MTM INR value, net Greeks, and 1-day 99% Delta-Normal & Delta-Gamma VaR."""
+    """Evaluate portfolio MTM INR value, Black-76 net Greeks, and 1-day 99% Delta-Normal & Delta-Gamma VaR."""
     raw_positions = [leg.model_dump() for leg in payload.positions]
     return evaluate_portfolio_risk(
         positions=raw_positions,
@@ -332,6 +685,24 @@ def calculate_portfolio_var(payload: PortfolioVaRRequest) -> dict[str, float]:
         risk_free_rate=payload.risk_free_rate,
         annual_vol=payload.annual_vol,
         confidence_level=payload.confidence_level,
+        synthetic_future=payload.synthetic_future,
+    )
+
+
+@app.post("/risk/strategy-payoff", tags=["Risk"])
+def evaluate_strategy_payoff(payload: StrategyPayoffRequest) -> dict[str, Any]:
+    """Evaluate multi-leg Black-76 payoff, MTM P&L, 95%/99% VaR, SEBI margin, & 2D Spot x IV stress matrix."""
+    raw_legs = [leg.model_dump(exclude_none=True) for leg in payload.legs]
+    return calculate_strategy_payoff_and_risk(
+        legs=raw_legs,
+        spot=payload.spot,
+        forward=payload.forward,
+        T=payload.T,
+        confidence_level=payload.confidence_level,
+        daily_vol=payload.daily_vol,
+        annual_vol=payload.annual_vol,
+        expiry_date=payload.expiry_date,
+        is_expiry_day=payload.is_expiry_day,
     )
 
 
@@ -342,39 +713,241 @@ def calculate_portfolio_risk_legacy(positions: list[OptionPosition]) -> dict[str
 
 
 @app.post("/etl/ingest/{symbol}", response_model=IngestChainResponse, tags=["ETL"])
-def ingest_symbol_option_chain(
+async def ingest_symbol_option_chain(
     symbol: str,
     days_to_expiry: float | None = Query(
         default=None,
         ge=0.0,
-        description="Optional days-to-expiry override (defaults to nearest active NSE expiry)",
+        description="Optional days-to-expiry override (defaults to nearest active exchange expiry)",
     ),
-    db: Session = Depends(get_db),
+    expiry: str | None = Query(
+        default=None,
+        description="Optional active expiry date string (e.g. 08-Dec-2026)",
+    ),
 ) -> IngestChainResponse:
-    """Ingest live NSE/yfinance option chain for ``symbol`` into SQL."""
-    clean_symbol = symbol.strip().upper()
-    if not clean_symbol:
-        raise HTTPException(status_code=400, detail="Symbol cannot be empty.")
+    """Ingest live NSE/BSE/Groww/yfinance option chain for ``symbol`` into SQL without blocking the event loop."""
+    clean_symbol = _validate_symbol_or_400(symbol)
+    req_exp = (expiry or "").strip() or None
+    override_fn = app.dependency_overrides.get(get_db)
 
-    summary = ingest_nse_option_chain(
-        symbol=clean_symbol,
-        days_to_expiry=days_to_expiry,
-        db=db,
-    )
+    def _run_ingest() -> dict[str, object]:
+        if override_fn is not None:
+            gen = override_fn()
+            test_db = next(gen)
+            try:
+                summary_res = ingest_nse_option_chain(
+                    symbol=clean_symbol,
+                    days_to_expiry=days_to_expiry,
+                    db=test_db,
+                    expiry=req_exp,
+                )
+                market_stream_manager.sync_from_db(clean_symbol, db=test_db, expiry=req_exp)
+            finally:
+                try:
+                    next(gen)
+                except StopIteration:
+                    pass
+        else:
+            summary_res = ingest_nse_option_chain(
+                symbol=clean_symbol,
+                days_to_expiry=days_to_expiry,
+                db=None,
+                expiry=req_exp,
+            )
+            market_stream_manager.sync_from_db(clean_symbol, db=None, expiry=req_exp)
+        s_key = market_stream_manager._state_key(clean_symbol, req_exp)
+        if s_key in market_stream_manager._states:
+            market_stream_manager._states[s_key].session_ingested = True
+        return summary_res
+
+    summary = await asyncio.to_thread(_run_ingest)
     return IngestChainResponse(**summary)
 
 
 @app.get("/analytics/{symbol}", response_model=ChainAnalyticsResponse, tags=["Analytics"])
-def get_symbol_analytics(
+async def get_symbol_analytics(
     symbol: str,
-    db: Session = Depends(get_db),
+    expiry: str | None = Query(
+        default=None,
+        description="Optional active expiry date string (e.g. 08-Dec-2026)",
+    ),
 ) -> ChainAnalyticsResponse:
-    """Return latest PCR, Max-OI support/resistance, and strike-level OI breakdown for ``symbol``."""
-    clean_symbol = symbol.strip().upper()
-    analytics = get_pcr_and_max_oi_analytics(symbol=clean_symbol, db=db)
+    """Return latest PCR, Max-OI support/resistance, Buyer Theta/ATM IV, and strike OI breakdown non-blockingly."""
+    clean_symbol = _validate_symbol_or_400(symbol)
+    req_exp = (expiry or "").strip() or None
+    override_fn = app.dependency_overrides.get(get_db)
+    is_pytest = bool(os.getenv("PYTEST_CURRENT_TEST"))
+
+    # Fast-path during live market hours if background 4s sync is keeping state fresh (< 6s)
+    if override_fn is None and not is_pytest and not market_stream_manager.is_state_stale(
+        clean_symbol,
+        max_age_seconds=8.0 if is_market_open_ist() else 60.0,
+        expiry=req_exp,
+    ):
+        live_frame = market_stream_manager.next_tick_frame(
+            clean_symbol,
+            advance=False,
+            expiry=req_exp,
+        )
+        return ChainAnalyticsResponse(
+            **{k: v for k, v in live_frame.items() if k != "timestamp_ms"},
+            captured_at=market_stream_manager._states[
+                market_stream_manager._state_key(clean_symbol, req_exp)
+            ].captured_at_str,
+        )
+
+    def _load_analytics() -> dict[str, object]:
+        max_age = 8.0 if (is_market_open_ist() and not is_pytest) else 60.0
+        if override_fn is not None:
+            gen = override_fn()
+            test_db = next(gen)
+            try:
+                analytics_res = get_pcr_and_max_oi_analytics(
+                    symbol=clean_symbol,
+                    db=test_db,
+                    expiry=req_exp,
+                )
+                if is_analytics_snapshot_stale(
+                    analytics_res,
+                    max_age_seconds=max_age,
+                    requested_expiry=req_exp,
+                ):
+                    market_stream_manager.ingest_and_sync_sync(
+                        clean_symbol,
+                        db=test_db,
+                        expiry=req_exp,
+                    )
+                    analytics_res = get_pcr_and_max_oi_analytics(
+                        symbol=clean_symbol,
+                        db=test_db,
+                        expiry=req_exp,
+                    )
+            finally:
+                try:
+                    next(gen)
+                except StopIteration:
+                    pass
+        else:
+            analytics_res = get_pcr_and_max_oi_analytics(
+                symbol=clean_symbol,
+                db=None,
+                expiry=req_exp,
+            )
+            if is_analytics_snapshot_stale(
+                analytics_res,
+                max_age_seconds=max_age,
+                requested_expiry=req_exp,
+            ):
+                market_stream_manager.ingest_and_sync_sync(
+                    clean_symbol,
+                    db=None,
+                    expiry=req_exp,
+                )
+                analytics_res = get_pcr_and_max_oi_analytics(
+                    symbol=clean_symbol,
+                    db=None,
+                    expiry=req_exp,
+                )
+        return analytics_res
+
+    analytics = await asyncio.to_thread(_load_analytics)
     if analytics["captured_at"] is None or analytics["spot_price"] is None:
         raise HTTPException(
             status_code=404,
             detail=f"No option chain snapshots found for '{clean_symbol}'. Run POST /etl/ingest/{clean_symbol} first.",
         )
+    cached_exps = market_stream_manager.get_available_expiries(clean_symbol)
+    if cached_exps:
+        merged = list(cached_exps)
+        if analytics["expiry_date"] and analytics["expiry_date"] not in merged:
+            merged = [str(analytics["expiry_date"]), *merged[:5]]
+        analytics["available_expiries"] = merged[:6]
+
+    eff_call_chg, eff_put_chg, eff_signal = market_stream_manager.resolve_session_oi_flow(
+        symbol=clean_symbol,
+        total_call_oi=int(analytics["total_call_oi"]),  # type: ignore[arg-type]
+        total_put_oi=int(analytics["total_put_oi"]),  # type: ignore[arg-type]
+        raw_call_oi_change=int(analytics["total_call_oi_change"]),  # type: ignore[arg-type]
+        raw_put_oi_change=int(analytics["total_put_oi_change"]),  # type: ignore[arg-type]
+    )
+    analytics["total_call_oi_change"] = eff_call_chg
+    analytics["total_put_oi_change"] = eff_put_chg
+    analytics["oi_buildup_signal"] = eff_signal
     return ChainAnalyticsResponse(**analytics)
+
+
+@app.websocket("/ws/market/{symbol}")
+async def websocket_market_stream(
+    websocket: WebSocket,
+    symbol: str,
+    expiry: str | None = Query(default=None),
+) -> None:
+    """Stream sub-second (250ms / 4Hz) live spot, option LTPs, and OI analytics over WebSocket."""
+    clean_symbol = symbol.strip().upper()
+    if clean_symbol not in market_stream_manager.SUPPORTED_SYMBOLS:
+        await websocket.close(code=1008, reason=f"Unsupported symbol '{clean_symbol}'.")
+        return
+
+    req_exp = (expiry or websocket.query_params.get("expiry") or "").strip() or None
+    exp_bucket = req_exp or ""
+
+    await websocket.accept()
+    _active_ws_clients[clean_symbol] = _active_ws_clients.get(clean_symbol, 0) + 1
+    sym_exps = _active_ws_expiries.setdefault(clean_symbol, {})
+    sym_exps[exp_bucket] = sym_exps.get(exp_bucket, 0) + 1
+    _start_symbol_dual_loops(clean_symbol)
+
+    override_fn = app.dependency_overrides.get(get_db)
+    try:
+        if override_fn is not None:
+            gen = override_fn()
+            test_db = next(gen)
+            try:
+                await market_stream_manager.ensure_initialized(
+                    clean_symbol,
+                    db=test_db,
+                    expiry=req_exp,
+                )
+            finally:
+                try:
+                    next(gen)
+                except StopIteration:
+                    pass
+        else:
+            await market_stream_manager.ensure_initialized(
+                clean_symbol,
+                db=None,
+                expiry=req_exp,
+            )
+
+        await websocket.send_json(
+            market_stream_manager.next_tick_frame(
+                clean_symbol,
+                advance=False,
+                expiry=req_exp,
+            )
+        )
+        is_pytest = bool(os.getenv("PYTEST_CURRENT_TEST"))
+        while True:
+            sleep_sec = 0.25 if (is_market_open_ist() or is_pytest) else 5.0
+            await asyncio.sleep(sleep_sec)
+            await websocket.send_json(
+                market_stream_manager.next_tick_frame(
+                    clean_symbol,
+                    advance=is_market_open_ist(),
+                    expiry=req_exp,
+                )
+            )
+    except WebSocketDisconnect:
+        return
+    except Exception:
+        return
+    finally:
+        _active_ws_clients[clean_symbol] = max(0, _active_ws_clients.get(clean_symbol, 1) - 1)
+        if clean_symbol in _active_ws_expiries and exp_bucket in _active_ws_expiries[clean_symbol]:
+            new_cnt = max(0, _active_ws_expiries[clean_symbol][exp_bucket] - 1)
+            if new_cnt == 0:
+                _active_ws_expiries[clean_symbol].pop(exp_bucket, None)
+            else:
+                _active_ws_expiries[clean_symbol][exp_bucket] = new_cnt
+        _stop_symbol_dual_loops_if_idle(clean_symbol)

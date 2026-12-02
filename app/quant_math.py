@@ -6,8 +6,9 @@ Designed for European equity index options (NSE ``CE`` for Call, ``PE`` for Put)
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 from scipy.optimize import brentq
 from scipy.stats import norm
@@ -17,6 +18,8 @@ OptionType = Literal["CE", "PE"]
 DEFAULT_RISK_FREE_RATE: float = 0.068  # RBI T-bill benchmark (6.80% annualized)
 IV_LOWER_BOUND: float = 1e-4
 IV_UPPER_BOUND: float = 5.0
+BLACK76_IV_LOWER_BOUND: float = 0.01
+BLACK76_IV_UPPER_BOUND: float = 5.0
 
 
 @dataclass(frozen=True)
@@ -294,3 +297,170 @@ def black_scholes_greeks(
         vega=metrics["vega"],
         rho=metrics["rho"],
     )
+
+
+def compute_synthetic_future(
+    spot_price: float,
+    strike_quotes: Sequence[dict[str, Any]],
+) -> float:
+    """Compute Synthetic Futures Price ``F = K_atm + atm_call_ltp - atm_put_ltp`` at min |C - P|.
+
+    Falls back cleanly to ``spot_price`` when paired ATM Call/Put quotes are unavailable
+    or when synthetic parity deviates unreasonably (> 5%) due to illiquid/partial data.
+    """
+    if spot_price <= 0.0 or not strike_quotes:
+        return round(max(spot_price, 0.0), 2)
+
+    valid_pairs: list[tuple[float, float, float]] = []
+    near_pairs: list[tuple[float, float, float]] = []
+    band = spot_price * 0.04
+
+    for row in strike_quotes:
+        k_val = float(row.get("strike_price") or row.get("strike") or 0.0)
+        c_ltp = float(row.get("call_ltp") or 0.0)
+        p_ltp = float(row.get("put_ltp") or 0.0)
+        if k_val > 0.0 and c_ltp > 0.0 and p_ltp > 0.0:
+            valid_pairs.append((k_val, c_ltp, p_ltp))
+            if abs(k_val - spot_price) <= band and (c_ltp > 0.5 or p_ltp > 0.5):
+                near_pairs.append((k_val, c_ltp, p_ltp))
+
+    candidates = near_pairs if near_pairs else valid_pairs
+    if not candidates:
+        return round(spot_price, 2)
+
+    k_atm, atm_c, atm_p = min(
+        candidates,
+        key=lambda item: (abs(item[1] - item[2]), abs(item[0] - spot_price)),
+    )
+    synthetic_f = k_atm + atm_c - atm_p
+    if synthetic_f <= 0.0 or abs(synthetic_f - spot_price) / spot_price > 0.05:
+        return round(spot_price, 2)
+    return round(synthetic_f, 2)
+
+
+def black76_price(
+    F: float,
+    K: float,
+    T: float,
+    sigma: float,
+    option_type: str = "CE",
+) -> float:
+    """Compute undiscounted Black-76 forward option price (``r = 0`` on synthetic forward ``F``)."""
+    opt = _validate_core_inputs(F, K, option_type)
+    intrinsic = _intrinsic_value(F, K, opt)
+    if T <= 0.0 or sigma <= 0.0:
+        return intrinsic
+
+    sqrt_T = math.sqrt(T)
+    d1 = (math.log(F / K) + 0.5 * sigma * sigma * T) / (sigma * sqrt_T)
+    d2 = d1 - sigma * sqrt_T
+
+    if opt == "CE":
+        return float(F * norm.cdf(d1) - K * norm.cdf(d2))
+    return float(K * norm.cdf(-d2) - F * norm.cdf(-d1))
+
+
+def calculate_black76_greeks(
+    F: float,
+    K: float,
+    T: float,
+    sigma: float,
+    option_type: str = "CE",
+) -> dict[str, float]:
+    """Calculate institutional Black-76 option price and Greeks on synthetic forward ``F``.
+
+    Conventions (matching Sensibull, Groww, and Angel One):
+        - ``delta``: ``N(d1)`` for Call (``0`` to ``1``, ~``0.50`` ATM) and ``N(d1) - 1`` for Put (~``-0.50`` ATM).
+        - ``gamma``: ``n(d1) / (F * sigma * sqrt(T))`` (identical for Call and Put).
+        - ``theta``: ``-(F * n(d1) * sigma) / (2 * sqrt(T)) / 365`` per calendar day (symmetric).
+        - ``vega``: ``(F * n(d1) * sqrt(T)) / 100`` per 1% IV move (identical for Call and Put).
+    """
+    opt = _validate_core_inputs(F, K, option_type)
+    intrinsic = _intrinsic_value(F, K, opt)
+
+    if T <= 0.0 or sigma <= 0.0:
+        if opt == "CE":
+            delta = 1.0 if F > K else 0.0
+        else:
+            delta = -1.0 if F < K else 0.0
+        return {
+            "price": intrinsic,
+            "delta": delta,
+            "gamma": 0.0,
+            "theta": 0.0,
+            "vega": 0.0,
+            "rho": 0.0,
+        }
+
+    sqrt_T = math.sqrt(T)
+    d1 = (math.log(F / K) + 0.5 * sigma * sigma * T) / (sigma * sqrt_T)
+    d2 = d1 - sigma * sqrt_T
+    pdf_d1 = float(norm.pdf(d1))
+    cdf_d1 = float(norm.cdf(d1))
+
+    if opt == "CE":
+        price = float(F * cdf_d1 - K * float(norm.cdf(d2)))
+        delta = cdf_d1
+    else:
+        price = float(K * float(norm.cdf(-d2)) - F * float(norm.cdf(-d1)))
+        delta = cdf_d1 - 1.0
+
+    gamma = pdf_d1 / (F * sigma * sqrt_T)
+    theta = -(F * pdf_d1 * sigma) / (2.0 * sqrt_T) / 365.0
+    vega = (F * pdf_d1 * sqrt_T) / 100.0
+
+    return {
+        "price": price,
+        "delta": delta,
+        "gamma": gamma,
+        "theta": theta,
+        "vega": vega,
+        "rho": 0.0,
+    }
+
+
+def solve_black76_iv(
+    market_price: float,
+    F: float,
+    K: float,
+    T: float,
+    option_type: str = "CE",
+) -> float | None:
+    """Solve Black-76 implied volatility over ``[0.01, 5.0]`` via Brent's method.
+
+    Returns ``None`` when ``T <= 0`` or ``market_price <= intrinsic_value + 0.05``
+    (e.g. noisy deep-ITM quotes at or below intrinsic parity).
+    """
+    opt = _validate_core_inputs(F, K, option_type)
+    intrinsic = _intrinsic_value(F, K, opt)
+
+    if T <= 0.0 or market_price <= 0.0 or market_price <= intrinsic + 0.05:
+        return None
+
+    def objective(vol: float) -> float:
+        return black76_price(F, K, T, vol, opt) - market_price
+
+    low_diff = objective(BLACK76_IV_LOWER_BOUND)
+    if abs(low_diff) <= 1e-12:
+        return BLACK76_IV_LOWER_BOUND
+    if low_diff > 0.0:
+        return None
+
+    high_diff = objective(BLACK76_IV_UPPER_BOUND)
+    if abs(high_diff) <= 1e-12:
+        return BLACK76_IV_UPPER_BOUND
+    if high_diff < 0.0:
+        return None
+
+    try:
+        return float(
+            brentq(
+                objective,
+                BLACK76_IV_LOWER_BOUND,
+                BLACK76_IV_UPPER_BOUND,
+                xtol=1e-8,
+                maxiter=100,
+            )
+        )
+    except ValueError:
+        return None

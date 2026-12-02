@@ -1,352 +1,900 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { Activity, AlertTriangle, BarChart3, Calculator, ShieldAlert } from 'lucide-react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
-  NSE_LOT_SIZES,
+  Activity,
+  AlertTriangle,
+  BarChart3,
+  Calculator,
+  Calendar,
+  CheckCircle2,
+  ChevronDown,
+  ShieldAlert,
+} from 'lucide-react'
+import {
+  DEFAULT_INDEX_CONFIGS,
+  ORDERED_INDEX_SYMBOLS,
+  WS_BASE_URL,
   apiClient,
-  snapStrikeToAtm,
+  formatIndexDropdownLabel,
+  isMarketOpenIstClient,
+  snapStrikeToStep,
   type ChainAnalyticsResponse,
   type GreeksPricingResponse,
+  type IndexMetadata,
   type IndexSymbol,
+  type MarketStreamTickFrame,
   type PortfolioPositionLeg,
-  type PortfolioVaRResponse,
+  type StrategyPayoffResponse,
 } from './api/client'
-import { OptionChainTab } from './components/OptionChainTab'
+import { OptionChainTab, type QuickTradeOrder } from './components/OptionChainTab'
 import { OptionPricerTab, type PricerFormState } from './components/OptionPricerTab'
 import { PortfolioVarTab } from './components/PortfolioVarTab'
 
 type WorkspaceTab = 'pricer' | 'portfolio' | 'chain'
 
+interface ToastNotification {
+  id: number
+  side: 'BUY' | 'SELL'
+  message: string
+}
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('chain')
   const [symbol, setSymbol] = useState<IndexSymbol>('NIFTY')
-  const [etlDte, setEtlDte] = useState<number>(7)
+  const [selectedExpiry, setSelectedExpiry] = useState<string>('')
+  const [availableExpiries, setAvailableExpiries] = useState<string[]>([])
+  const [indexRegistry, setIndexRegistry] =
+    useState<Record<IndexSymbol, IndexMetadata>>(DEFAULT_INDEX_CONFIGS)
+
+  const activeIndexMeta: IndexMetadata = indexRegistry[symbol] ?? DEFAULT_INDEX_CONFIGS[symbol]
 
   const [healthStatus, setHealthStatus] = useState<'checking' | 'online' | 'offline'>('checking')
-  const [engineVersion, setEngineVersion] = useState<string>('0.1.0')
+  const [wsConnected, setWsConnected] = useState<boolean>(false)
+  const [marketStatus, setMarketStatus] = useState<'OPEN' | 'CLOSED'>(() =>
+    isMarketOpenIstClient() ? 'OPEN' : 'CLOSED',
+  )
   const [errorBanner, setErrorBanner] = useState<string | null>(null)
+  const [toast, setToast] = useState<ToastNotification | null>(null)
 
-  // Live Spot & 15s Auto-Polling state
-  const [liveSpot, setLiveSpot] = useState<number>(24200)
-  const [livePolling, setLivePolling] = useState<boolean>(false)
-  const [lastTickTime, setLastTickTime] = useState<string | null>(null)
+  // Real-time Spot, Synthetic Futures (F), Exact T (years), & Previous-Close Benchmark state
+  const [liveSpot, setLiveSpot] = useState<number>(DEFAULT_INDEX_CONFIGS.NIFTY.fallback_spot)
+  const [syntheticFuture, setSyntheticFuture] = useState<number>(
+    DEFAULT_INDEX_CONFIGS.NIFTY.fallback_spot,
+  )
+  const [timeToExpiryYears, setTimeToExpiryYears] = useState<number>(7 / 365)
+  const [previousClose, setPreviousClose] = useState<number>(
+    DEFAULT_INDEX_CONFIGS.NIFTY.fallback_spot,
+  )
+  const [spotChange, setSpotChange] = useState<number>(0)
+  const [spotChangePct, setSpotChangePct] = useState<number>(0)
+  const [isPositive, setIsPositive] = useState<boolean>(true)
 
   // Tab 1: Option Pricer & Payoff state
   const [pricerForm, setPricerForm] = useState<PricerFormState>({
-    spot: 24200,
-    strike: 24200,
+    spot: DEFAULT_INDEX_CONFIGS.NIFTY.fallback_spot,
+    strike: DEFAULT_INDEX_CONFIGS.NIFTY.fallback_spot,
     days_to_expiry: 7,
     volatility: 0.145,
-    risk_free_rate: 0.068,
+    risk_free_rate: 0.055,
+    pricing_model: 'black76',
     option_type: 'CE',
     market_price: '',
   })
+  const [pricerSpotLocked, setPricerSpotLocked] = useState<boolean>(false)
+  const [pricerDteLocked, setPricerDteLocked] = useState<boolean>(false)
+  const [pricerVolLocked, setPricerVolLocked] = useState<boolean>(false)
   const [greeksResult, setGreeksResult] = useState<GreeksPricingResponse | null>(null)
   const [pricerLoading, setPricerLoading] = useState<boolean>(false)
 
-  // Tab 2: Portfolio & Delta-Gamma VaR state (Pre-loaded with Short 2-Lot NIFTY ATM Straddle: -130 CE & -130 PE)
-  const [portfolioSpot, setPortfolioSpot] = useState<number>(24200)
+  // Tab 2: Portfolio & Delta-Gamma VaR state (Default 1-Lot Short ATM Straddle)
+  const [portfolioSpot, setPortfolioSpot] = useState<number>(
+    DEFAULT_INDEX_CONFIGS.NIFTY.fallback_spot,
+  )
+  const [portfolioSpotLocked, setPortfolioSpotLocked] = useState<boolean>(false)
+  const [portfolioVolLocked, setPortfolioVolLocked] = useState<boolean>(false)
   const [annualVol, setAnnualVol] = useState<number>(0.145)
+  const [confidenceLevel, setConfidenceLevel] = useState<0.95 | 0.99>(0.99)
   const [legs, setLegs] = useState<PortfolioPositionLeg[]>([
     {
       id: 'straddle-ce',
-      strike: 24200,
+      side: 'SELL',
+      lots: 1,
+      strike: DEFAULT_INDEX_CONFIGS.NIFTY.fallback_spot,
       days_to_expiry: 7,
       option_type: 'CE',
-      quantity: -130,
+      quantity: -DEFAULT_INDEX_CONFIGS.NIFTY.lot_size,
+      entry_price: 185,
+      live_ltp: 185,
       iv: 0.145,
     },
     {
       id: 'straddle-pe',
-      strike: 24200,
+      side: 'SELL',
+      lots: 1,
+      strike: DEFAULT_INDEX_CONFIGS.NIFTY.fallback_spot,
       days_to_expiry: 7,
       option_type: 'PE',
-      quantity: -130,
+      quantity: -DEFAULT_INDEX_CONFIGS.NIFTY.lot_size,
+      entry_price: 185,
+      live_ltp: 185,
       iv: 0.145,
     },
   ])
-  const [varResult, setVarResult] = useState<PortfolioVaRResponse | null>(null)
+  const [strategyResult, setStrategyResult] = useState<StrategyPayoffResponse | null>(null)
   const [varLoading, setVarLoading] = useState<boolean>(false)
 
-  // Tab 3: NSE Option Chain & SQL Analytics state
+  // Tab 3: Option Chain & Market Pulse state
   const [analytics, setAnalytics] = useState<ChainAnalyticsResponse | null>(null)
-  const [etlLoading, setEtlLoading] = useState<boolean>(false)
 
-  const initialMountRef = useRef<boolean>(true)
+  const activeTabRef = useRef<WorkspaceTab>(activeTab)
+  activeTabRef.current = activeTab
+  const pricerLockedRef = useRef<boolean>(pricerSpotLocked)
+  pricerLockedRef.current = pricerSpotLocked
+  const portfolioLockedRef = useRef<boolean>(portfolioSpotLocked)
+  portfolioLockedRef.current = portfolioSpotLocked
+  const calibratedChainKeyRef = useRef<string | null>(null)
+  const pricerOptionTypeRef = useRef<'CE' | 'PE'>(pricerForm.option_type)
+  pricerOptionTypeRef.current = pricerForm.option_type
+  const toastTimerRef = useRef<number | undefined>(undefined)
 
-  const runEtlAndSync = useCallback(
-    async (
-      targetSymbol: IndexSymbol,
-      dteOverride: number | undefined,
-      resetPortfolioStraddle: boolean,
-    ) => {
-      setEtlLoading(true)
-      setErrorBanner(null)
-      try {
-        const health = await apiClient.getHealth()
-        setHealthStatus('online')
-        setEngineVersion(health.version)
-
-        const ingestRes = await apiClient.ingestOptionChain(targetSymbol, dteOverride)
-        const chainRes = await apiClient.getChainAnalytics(targetSymbol)
-
-        const fetchedSpot = chainRes.spot_price || ingestRes.spot_price
-        const liveVol = chainRes.realized_vol || ingestRes.realized_vol || 0.145
-        const activeDte = Math.max(1, Math.round(ingestRes.days_to_expiry || 7))
-        const atmStrike = chainRes.atm_strike ?? snapStrikeToAtm(fetchedSpot, targetSymbol)
-        const twoLots = NSE_LOT_SIZES[targetSymbol] * 2
-
-        setAnalytics(chainRes)
-        setLiveSpot(fetchedSpot)
-        setLastTickTime(chainRes.captured_at)
-        setEtlDte(activeDte)
-
-        // Synchronize Option Pricer inputs to live NSE spot, ATM strike, active DTE & IV
-        setPricerForm((prev) => ({
-          ...prev,
-          spot: fetchedSpot,
-          strike: atmStrike,
-          days_to_expiry: activeDte,
-          volatility: liveVol,
-        }))
-
-        // Synchronize Portfolio Spot & benchmark vol
-        setPortfolioSpot(fetchedSpot)
-        setAnnualVol(liveVol)
-        if (resetPortfolioStraddle) {
-          setLegs([
-            {
-              id: crypto.randomUUID(),
-              strike: atmStrike,
-              days_to_expiry: activeDte,
-              option_type: 'CE',
-              quantity: -twoLots,
-              iv: liveVol,
-            },
-            {
-              id: crypto.randomUUID(),
-              strike: atmStrike,
-              days_to_expiry: activeDte,
-              option_type: 'PE',
-              quantity: -twoLots,
-              iv: liveVol,
-            },
-          ])
-        }
-      } catch (err) {
-        setHealthStatus('offline')
-        setErrorBanner(
-          err instanceof Error
-            ? `FastAPI backend unreachable at ${apiClient.baseUrl} (${err.message}). Run: uvicorn app.main:app --port 8000`
-            : 'Unable to reach FastAPI backend.',
-        )
-      } finally {
-        setEtlLoading(false)
-      }
-    },
-    [],
-  )
-
+  // Hydrate centralized 6-index metadata dynamically from GET /indices
   useEffect(() => {
-    const isInitial = initialMountRef.current
-    initialMountRef.current = false
-    void runEtlAndSync(symbol, undefined, !isInitial)
-  }, [symbol, runEtlAndSync])
-
-  // LIVE POLLING (15s) interval: refreshes live spot tick & option chain automatically
-  useEffect(() => {
-    if (!livePolling || healthStatus !== 'online') return
-    const timer = window.setInterval(async () => {
+    let active = true
+    const loadIndices = async () => {
       try {
-        const tick = await apiClient.getLiveTick(symbol)
-        setLiveSpot(tick.spot_price)
-        setLastTickTime(tick.timestamp)
-        const ingestRes = await apiClient.ingestOptionChain(symbol)
-        const chainRes = await apiClient.getChainAnalytics(symbol)
-        setAnalytics(chainRes)
-        setLiveSpot(chainRes.spot_price || ingestRes.spot_price || tick.spot_price)
+        const list = await apiClient.getIndices()
+        if (!active || !Array.isArray(list) || list.length === 0) return
+        setIndexRegistry((prev) => {
+          const next = { ...prev }
+          for (const item of list) {
+            if (item.symbol in next) {
+              next[item.symbol] = item
+            }
+          }
+          return next
+        })
       } catch {
-        // Keep last valid state on transient tick timeout
+        // Uses DEFAULT_INDEX_CONFIGS until backend comes online
       }
-    }, 15000)
-    return () => window.clearInterval(timer)
-  }, [livePolling, healthStatus, symbol])
+    }
+    void loadIndices()
+    return () => {
+      active = false
+    }
+  }, [])
 
-  // Poll /health every 3s when offline so dashboard recovers automatically
+  const showToast = (side: 'BUY' | 'SELL', message: string) => {
+    if (toastTimerRef.current !== undefined) {
+      window.clearTimeout(toastTimerRef.current)
+    }
+    setToast({ id: Date.now(), side, message })
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null)
+    }, 3600)
+  }
+
+  const handleTabSwitch = (nextTab: WorkspaceTab) => {
+    if (nextTab === 'pricer' && !pricerSpotLocked) {
+      setPricerForm((prev) => (prev.spot === liveSpot ? prev : { ...prev, spot: liveSpot }))
+    } else if (nextTab === 'portfolio' && !portfolioSpotLocked) {
+      setPortfolioSpot((prev) => (prev === liveSpot ? prev : liveSpot))
+    }
+    setActiveTab(nextTab)
+  }
+
+  const handleSymbolSwitch = (nextSym: IndexSymbol) => {
+    if (nextSym === symbol) return
+    const nextMeta = indexRegistry[nextSym] ?? DEFAULT_INDEX_CONFIGS[nextSym]
+    const seedSpot = nextMeta.fallback_spot
+    const seedAtm = snapStrikeToStep(seedSpot, nextMeta.strike_step)
+
+    calibratedChainKeyRef.current = null
+    setSelectedExpiry('')
+    setAvailableExpiries([])
+    setPricerSpotLocked(false)
+    setPricerDteLocked(false)
+    setPricerVolLocked(false)
+    setPortfolioSpotLocked(false)
+    setPortfolioVolLocked(false)
+    setAnalytics(null)
+    setLiveSpot(seedSpot)
+    setSyntheticFuture(seedSpot)
+    setTimeToExpiryYears(7 / 365)
+    setPreviousClose(seedSpot)
+    setSpotChange(0)
+    setSpotChangePct(0)
+    setIsPositive(true)
+
+    setPricerForm((prevForm) => ({
+      ...prevForm,
+      spot: seedSpot,
+      strike: seedAtm,
+      market_price: '',
+    }))
+    setPortfolioSpot(seedSpot)
+    setLegs([
+      {
+        id: crypto.randomUUID(),
+        side: 'SELL',
+        lots: 1,
+        strike: seedAtm,
+        days_to_expiry: 7,
+        option_type: 'CE',
+        quantity: -nextMeta.lot_size,
+        entry_price: 150,
+        live_ltp: 150,
+        iv: annualVol,
+      },
+      {
+        id: crypto.randomUUID(),
+        side: 'SELL',
+        lots: 1,
+        strike: seedAtm,
+        days_to_expiry: 7,
+        option_type: 'PE',
+        quantity: -nextMeta.lot_size,
+        entry_price: 150,
+        live_ltp: 150,
+        iv: annualVol,
+      },
+    ])
+    setSymbol(nextSym)
+  }
+
+  const handleExpirySwitch = (nextExp: string) => {
+    if (nextExp === selectedExpiry) return
+    calibratedChainKeyRef.current = null
+    setPricerSpotLocked(false)
+    setPricerDteLocked(false)
+    setPricerVolLocked(false)
+    setPortfolioSpotLocked(false)
+    setPortfolioVolLocked(false)
+    setSelectedExpiry(nextExp)
+  }
+
+  const resetPricerToLiveMarket = () => {
+    const step = analytics?.strike_step || activeIndexMeta.strike_step
+    const atm = snapStrikeToStep(syntheticFuture || liveSpot, step)
+    const syncedDte = Number((timeToExpiryYears * 365).toFixed(2))
+    const atmRow = analytics?.strikes_oi?.find((r) => r.strike_price === atm)
+    const baseIv =
+      analytics?.atm_iv && analytics.atm_iv > 0
+        ? Number((analytics.atm_iv / 100).toFixed(4))
+        : analytics?.realized_vol || 0.145
+    const targetIv =
+      atmRow && (pricerForm.option_type === 'CE' ? atmRow.call_iv : atmRow.put_iv) > 0
+        ? Number(
+            (pricerForm.option_type === 'CE' ? atmRow.call_iv : atmRow.put_iv).toFixed(4),
+          )
+        : baseIv
+
+    setPricerSpotLocked(false)
+    setPricerDteLocked(false)
+    setPricerVolLocked(false)
+    setPricerForm((prev) => ({
+      ...prev,
+      spot: liveSpot,
+      strike: atm,
+      days_to_expiry: syncedDte,
+      volatility: targetIv,
+      pricing_model: 'black76',
+      risk_free_rate: 0.055,
+      market_price: '',
+    }))
+  }
+
+  const resetPortfolioToLiveMarket = () => {
+    const baseIv =
+      analytics?.atm_iv && analytics.atm_iv > 0
+        ? Number((analytics.atm_iv / 100).toFixed(4))
+        : analytics?.realized_vol || 0.145
+    setPortfolioSpotLocked(false)
+    setPortfolioVolLocked(false)
+    setPortfolioSpot(liveSpot)
+    setAnnualVol(baseIv)
+    if (analytics?.strikes_oi && analytics.strikes_oi.length > 0) {
+      setLegs((prevLegs) =>
+        prevLegs.map((leg) => {
+          const row = analytics.strikes_oi.find((r) => r.strike_price === leg.strike)
+          if (!row) return leg
+          const liveLtp = leg.option_type === 'CE' ? row.call_ltp : row.put_ltp
+          const liveIv = leg.option_type === 'CE' ? row.call_iv : row.put_iv
+          return {
+            ...leg,
+            live_ltp: liveLtp > 0 ? liveLtp : leg.live_ltp,
+            iv: liveIv > 0 ? Number(liveIv.toFixed(4)) : leg.iv,
+            time_to_expiry: timeToExpiryYears,
+            days_to_expiry: Number((timeToExpiryYears * 365).toFixed(2)),
+          }
+        }),
+      )
+    }
+  }
+
+  const handleQuickTrade = (order: QuickTradeOrder) => {
+    const lotSize = analytics?.lot_size || activeIndexMeta.lot_size
+    const syncedDte = Number((timeToExpiryYears * 365).toFixed(2))
+    const activeExp = analytics?.expiry_date || selectedExpiry || undefined
+    const cleanIv =
+      order.iv > 0
+        ? Number(order.iv.toFixed(4))
+        : Number((annualVol || 0.145).toFixed(4))
+
+    setLegs((prev) => {
+      const existingIdx = prev.findIndex(
+        (l) =>
+          l.side === order.side &&
+          l.option_type === order.optionType &&
+          l.strike === order.strike,
+      )
+      if (existingIdx >= 0) {
+        return prev.map((item, idx) => {
+          if (idx !== existingIdx) return item
+          const nextLots = item.lots + 1
+          const nextAvgEntry = Number(
+            ((item.entry_price * item.lots + order.ltp) / nextLots).toFixed(2),
+          )
+          return {
+            ...item,
+            lots: nextLots,
+            quantity: (order.side === 'BUY' ? 1 : -1) * nextLots * lotSize,
+            entry_price: nextAvgEntry,
+            live_ltp: order.ltp,
+            iv: cleanIv,
+            days_to_expiry: syncedDte,
+            time_to_expiry: timeToExpiryYears,
+            expiry_date: activeExp,
+          }
+        })
+      }
+      return [
+        ...prev,
+        {
+          id: crypto.randomUUID(),
+          side: order.side,
+          lots: 1,
+          strike: order.strike,
+          days_to_expiry: syncedDte,
+          time_to_expiry: timeToExpiryYears,
+          expiry_date: activeExp,
+          option_type: order.optionType,
+          quantity: (order.side === 'BUY' ? 1 : -1) * lotSize,
+          entry_price: order.ltp,
+          live_ltp: order.ltp,
+          iv: cleanIv,
+        },
+      ]
+    })
+
+    showToast(
+      order.side,
+      `${order.side} 1 Lot (${lotSize}) ${symbol} ${order.strike.toLocaleString('en-IN')} ${order.optionType} @ ₹${order.ltp.toFixed(2)}`,
+    )
+  }
+
+  // Lightweight health check probe
   useEffect(() => {
-    if (healthStatus !== 'offline') return
+    let active = true
+    const checkHealth = async () => {
+      try {
+        await apiClient.getHealth()
+        if (!active) return
+        setHealthStatus('online')
+        setErrorBanner(null)
+      } catch {
+        if (!active) return
+        setHealthStatus('offline')
+      }
+    }
+    void checkHealth()
     const timer = window.setInterval(() => {
-      void runEtlAndSync(symbol, undefined, false)
-    }, 3000)
-    return () => window.clearInterval(timer)
-  }, [healthStatus, symbol, runEtlAndSync])
+      setMarketStatus((prev) => {
+        const openNow = isMarketOpenIstClient()
+        if (!openNow && prev === 'OPEN') return 'CLOSED'
+        return prev
+      })
+      void checkHealth()
+    }, 15000)
+    return () => {
+      active = false
+      window.clearInterval(timer)
+    }
+  }, [])
 
-  // Evaluate Tab 1 Option Pricer Greeks
+  // Single clean 250ms WebSocket market stream (/ws/market/{symbol}?expiry=...) with 1s auto-reconnect
   useEffect(() => {
-    if (healthStatus !== 'online') return
+    let disposed = false
+    let ws: WebSocket | null = null
+    let reconnectTimer: number | undefined
+
+    const connect = () => {
+      if (disposed) return
+      const expiryQuery =
+        selectedExpiry.trim() !== ''
+          ? `?expiry=${encodeURIComponent(selectedExpiry.trim())}`
+          : ''
+      const socket = new WebSocket(
+        `${WS_BASE_URL}/ws/market/${encodeURIComponent(symbol)}${expiryQuery}`,
+      )
+      ws = socket
+
+      socket.onopen = () => {
+        if (disposed) return
+        setWsConnected(true)
+        setHealthStatus('online')
+        setErrorBanner(null)
+      }
+
+      socket.onmessage = (event) => {
+        if (disposed) return
+        try {
+          const frame = JSON.parse(String(event.data)) as MarketStreamTickFrame
+          if (frame.symbol !== symbol) return
+
+          const meta = indexRegistry[symbol] ?? DEFAULT_INDEX_CONFIGS[symbol]
+          const step = frame.strike_step || meta.strike_step
+          const lotSize = frame.lot_size || meta.lot_size
+          const prevCloseVal =
+            frame.previous_close > 0 ? frame.previous_close : frame.spot_price
+
+          const liveSf =
+            frame.synthetic_future && frame.synthetic_future > 0
+              ? frame.synthetic_future
+              : frame.spot_price
+          const liveTte =
+            frame.time_to_expiry_years && frame.time_to_expiry_years > 0
+              ? frame.time_to_expiry_years
+              : 7 / 365
+
+          setLiveSpot(frame.spot_price)
+          setSyntheticFuture(liveSf)
+          setTimeToExpiryYears(liveTte)
+          setPreviousClose(prevCloseVal)
+          setSpotChange(frame.spot_change)
+          setSpotChangePct(frame.spot_change_pct)
+          setIsPositive(
+            typeof frame.is_positive === 'boolean'
+              ? frame.is_positive
+              : frame.spot_price >= prevCloseVal,
+          )
+          if (frame.market_status === 'OPEN' || frame.market_status === 'CLOSED') {
+            setMarketStatus(frame.market_status)
+          } else {
+            setMarketStatus(isMarketOpenIstClient() ? 'OPEN' : 'CLOSED')
+          }
+          if (Array.isArray(frame.available_expiries) && frame.available_expiries.length > 0) {
+            setAvailableExpiries(frame.available_expiries)
+          } else if (frame.expiry_date) {
+            setAvailableExpiries((prev) =>
+              prev.includes(frame.expiry_date) ? prev : [frame.expiry_date, ...prev],
+            )
+          }
+          setAnalytics(frame)
+
+          const chainKey = `${symbol}::${frame.expiry_date || ''}`
+          const isFirstFrameForChain = calibratedChainKeyRef.current !== chainKey
+          if (isFirstFrameForChain) {
+            calibratedChainKeyRef.current = chainKey
+            const atm = snapStrikeToStep(liveSf, step)
+            const syncedDte = Number((liveTte * 365).toFixed(2))
+            const atmRow = frame.strikes_oi?.find((r) => r.strike_price === atm)
+            const baseRv =
+              frame.atm_iv && frame.atm_iv > 0
+                ? Number((frame.atm_iv / 100).toFixed(4))
+                : frame.realized_vol || 0.145
+            const ceAtmIv =
+              atmRow && atmRow.call_iv > 0 ? Number(atmRow.call_iv.toFixed(4)) : baseRv
+            const peAtmIv =
+              atmRow && atmRow.put_iv > 0 ? Number(atmRow.put_iv.toFixed(4)) : baseRv
+            const ceAtmLtp = atmRow && atmRow.call_ltp > 0 ? atmRow.call_ltp : 150
+            const peAtmLtp = atmRow && atmRow.put_ltp > 0 ? atmRow.put_ltp : 150
+            const pricerSigma =
+              pricerOptionTypeRef.current === 'CE' ? ceAtmIv : peAtmIv
+
+            setPricerForm((prevForm) => ({
+              ...prevForm,
+              spot: frame.spot_price,
+              strike: atm,
+              days_to_expiry: syncedDte,
+              volatility: pricerSigma,
+              market_price: '',
+            }))
+            setAnnualVol(baseRv)
+            setPortfolioSpot(frame.spot_price)
+            setLegs([
+              {
+                id: crypto.randomUUID(),
+                side: 'SELL',
+                lots: 1,
+                strike: atm,
+                days_to_expiry: syncedDte,
+                time_to_expiry: liveTte,
+                expiry_date: frame.expiry_date || undefined,
+                option_type: 'CE',
+                quantity: -lotSize,
+                entry_price: ceAtmLtp,
+                live_ltp: ceAtmLtp,
+                iv: ceAtmIv,
+              },
+              {
+                id: crypto.randomUUID(),
+                side: 'SELL',
+                lots: 1,
+                strike: atm,
+                days_to_expiry: syncedDte,
+                time_to_expiry: liveTte,
+                expiry_date: frame.expiry_date || undefined,
+                option_type: 'PE',
+                quantity: -lotSize,
+                entry_price: peAtmLtp,
+                live_ltp: peAtmLtp,
+                iv: peAtmIv,
+              },
+            ])
+          } else {
+            if (!pricerLockedRef.current) {
+              setPricerForm((prevForm) =>
+                prevForm.spot === frame.spot_price
+                  ? prevForm
+                  : { ...prevForm, spot: frame.spot_price },
+              )
+            }
+            if (!portfolioLockedRef.current) {
+              setPortfolioSpot((prevPortSpot) =>
+                prevPortSpot === frame.spot_price ? prevPortSpot : frame.spot_price,
+              )
+              if (frame.strikes_oi && frame.strikes_oi.length > 0) {
+                setLegs((prevLegs) => {
+                  let changed = false
+                  const updated = prevLegs.map((leg) => {
+                    const row = frame.strikes_oi.find((r) => r.strike_price === leg.strike)
+                    if (!row) return leg
+                    const nextLtp = leg.option_type === 'CE' ? row.call_ltp : row.put_ltp
+                    const nextIv = leg.option_type === 'CE' ? row.call_iv : row.put_iv
+                    if (
+                      nextLtp > 0 &&
+                      (Math.abs(nextLtp - leg.live_ltp) > 0.005 ||
+                        (nextIv > 0 && Math.abs(nextIv - (leg.iv ?? 0)) > 0.0005))
+                    ) {
+                      changed = true
+                      return {
+                        ...leg,
+                        live_ltp: nextLtp,
+                        iv: nextIv > 0 ? Number(nextIv.toFixed(4)) : leg.iv,
+                      }
+                    }
+                    return leg
+                  })
+                  return changed ? updated : prevLegs
+                })
+              }
+            }
+          }
+        } catch {
+          // Ignore malformed frame
+        }
+      }
+
+      socket.onerror = () => {
+        if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
+          socket.close()
+        }
+      }
+
+      socket.onclose = () => {
+        if (disposed) return
+        setWsConnected(false)
+        if (reconnectTimer !== undefined) window.clearTimeout(reconnectTimer)
+        reconnectTimer = window.setTimeout(connect, 1000)
+      }
+    }
+
+    connect()
+
+    return () => {
+      disposed = true
+      setWsConnected(false)
+      if (reconnectTimer !== undefined) window.clearTimeout(reconnectTimer)
+      if (ws) ws.close()
+    }
+  }, [symbol, selectedExpiry, indexRegistry])
+
+  // Debounced Tab 1 Option Pricer Black-76 / BSM evaluation
+  useEffect(() => {
+    if (healthStatus !== 'online' || activeTab !== 'pricer') return
     let cancelled = false
-    const run = async () => {
+    const timer = window.setTimeout(async () => {
       setPricerLoading(true)
       try {
         const parsedMkt =
           pricerForm.market_price.trim() !== '' ? Number(pricerForm.market_price) : undefined
+        const forwardForPricer =
+          pricerSpotLocked || syntheticFuture <= 0 ? pricerForm.spot : syntheticFuture
+        const exactTte =
+          !pricerDteLocked && timeToExpiryYears > 0 ? timeToExpiryYears : undefined
         const res = await apiClient.calculateGreeks({
           spot: pricerForm.spot,
+          synthetic_future: forwardForPricer,
           strike: pricerForm.strike,
           days_to_expiry: pricerForm.days_to_expiry,
+          time_to_expiry: exactTte,
           risk_free_rate: pricerForm.risk_free_rate,
+          pricing_model: pricerForm.pricing_model,
           volatility: parsedMkt !== undefined && parsedMkt > 0 ? undefined : pricerForm.volatility,
           market_price: parsedMkt !== undefined && parsedMkt > 0 ? parsedMkt : undefined,
           option_type: pricerForm.option_type,
         })
         if (!cancelled) setGreeksResult(res)
       } catch {
-        // Surfaced via connection status
+        // Surfaced via status dot
       } finally {
         if (!cancelled) setPricerLoading(false)
       }
-    }
-    void run()
+    }, 200)
     return () => {
       cancelled = true
+      window.clearTimeout(timer)
     }
-  }, [healthStatus, pricerForm])
+  }, [
+    healthStatus,
+    activeTab,
+    pricerForm,
+    pricerSpotLocked,
+    pricerDteLocked,
+    syntheticFuture,
+    timeToExpiryYears,
+  ])
 
-  // Evaluate Tab 2 Portfolio Greeks & Delta-Gamma VaR
+  // Debounced Tab 2 Unified Strategy Payoff, SEBI Margin, 95%/99% VaR, & 2D Stress Matrix evaluation
   useEffect(() => {
-    if (healthStatus !== 'online') return
+    if (healthStatus !== 'online' || activeTab !== 'portfolio') return
     if (legs.length === 0) {
-      setVarResult(null)
+      setStrategyResult(null)
       return
     }
     let cancelled = false
-    const run = async () => {
+    const timer = window.setTimeout(async () => {
       setVarLoading(true)
       try {
-        const res = await apiClient.calculatePortfolioVaR({
+        const basis = syntheticFuture > 0 ? syntheticFuture - liveSpot : 0
+        const forwardForPortfolio = portfolioSpotLocked
+          ? Math.max(1, portfolioSpot + basis)
+          : syntheticFuture || portfolioSpot
+        const activeExpStr = analytics?.expiry_date || selectedExpiry || undefined
+        const res = await apiClient.calculateStrategyPayoff({
           spot: portfolioSpot,
-          positions: legs.map(({ strike, days_to_expiry, option_type, quantity, iv }) => ({
-            strike,
-            days_to_expiry,
-            option_type,
-            quantity,
-            iv,
-          })),
-          risk_free_rate: 0.068,
+          forward: forwardForPortfolio,
+          T: timeToExpiryYears,
+          expiry_date: activeExpStr,
+          confidence_level: confidenceLevel,
           annual_vol: annualVol,
-          confidence_level: 0.99,
+          legs: legs.map((leg) => ({
+            strike: leg.strike,
+            option_type: leg.option_type,
+            signed_qty: leg.quantity,
+            entry_price: leg.entry_price,
+            live_ltp: portfolioSpotLocked ? undefined : leg.live_ltp,
+            iv: portfolioVolLocked ? annualVol : leg.iv,
+            days_to_expiry: leg.days_to_expiry,
+            time_to_expiry: leg.time_to_expiry,
+            expiry_date: leg.expiry_date,
+          })),
         })
-        if (!cancelled) setVarResult(res)
+        if (!cancelled) setStrategyResult(res)
       } catch {
-        // Surfaced via connection status
+        // Surfaced via status dot
       } finally {
         if (!cancelled) setVarLoading(false)
       }
-    }
-    void run()
+    }, 200)
     return () => {
       cancelled = true
+      window.clearTimeout(timer)
     }
-  }, [healthStatus, portfolioSpot, annualVol, legs])
+  }, [
+    healthStatus,
+    activeTab,
+    portfolioSpot,
+    portfolioSpotLocked,
+    portfolioVolLocked,
+    liveSpot,
+    syntheticFuture,
+    timeToExpiryYears,
+    confidenceLevel,
+    annualVol,
+    legs,
+    analytics?.expiry_date,
+    selectedExpiry,
+  ])
+
+  const nseIndices = useMemo(
+    () =>
+      ORDERED_INDEX_SYMBOLS.map((sym) => indexRegistry[sym]).filter(
+        (m) => m.exchange === 'NSE',
+      ),
+    [indexRegistry],
+  )
+
+  const bseIndices = useMemo(
+    () =>
+      ORDERED_INDEX_SYMBOLS.map((sym) => indexRegistry[sym]).filter(
+        (m) => m.exchange === 'BSE',
+      ),
+    [indexRegistry],
+  )
+
+  const expiryOptions = useMemo(() => {
+    const base =
+      analytics?.available_expiries && analytics.available_expiries.length > 0
+        ? analytics.available_expiries
+        : availableExpiries
+    const activeExp = analytics?.expiry_date ?? ''
+    if (activeExp && !base.includes(activeExp)) {
+      return [activeExp, ...base]
+    }
+    return base
+  }, [analytics, availableExpiries])
+
+  const activeExpiryValue = selectedExpiry || analytics?.expiry_date || expiryOptions[0] || ''
+
+  const atmIvDecimal =
+    analytics?.atm_iv && analytics.atm_iv > 0
+      ? analytics.atm_iv / 100
+      : analytics?.realized_vol || annualVol
+
+  const pricerHasOverrides =
+    pricerSpotLocked ||
+    pricerDteLocked ||
+    pricerVolLocked ||
+    pricerForm.pricing_model !== 'black76' ||
+    pricerForm.market_price.trim() !== ''
+
+  const portfolioHasOverrides = portfolioSpotLocked || portfolioVolLocked
 
   const navTabs: Array<{ id: WorkspaceTab; label: string; icon: typeof Calculator }> = [
     { id: 'pricer', label: 'Option Pricer & Payoff', icon: Calculator },
     { id: 'portfolio', label: 'Portfolio & Delta-Gamma VaR', icon: ShieldAlert },
-    { id: 'chain', label: 'NSE Option Chain & SQL Analytics', icon: BarChart3 },
+    { id: 'chain', label: 'Option Chain & Market Pulse', icon: BarChart3 },
   ]
 
+  const steadyDayColor = isPositive ? 'text-[#00E5A0]' : 'text-[#FF3B5C]'
+
   return (
-    <div className="min-h-screen bg-[#050810] text-slate-200 flex flex-col">
+    <div className="min-h-screen bg-[#090B10] text-[#F1F5F9] flex flex-col">
       {/* Top Institutional Navigation Header */}
-      <header className="sticky top-0 z-30 border-b border-slate-800/90 bg-[#070c18]/95 backdrop-blur-md">
-        <div className="mx-auto max-w-[1600px] px-4 pt-3 pb-0 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            {/* Brand Title */}
-            <div className="flex items-center gap-3">
-              <div className="flex h-9 w-9 items-center justify-center rounded-lg border border-cyan-500/30 bg-cyan-500/15 text-cyan-400">
+      <header className="relative z-20 shrink-0 border-b border-[#1E2538] bg-[#111520]">
+        <div className="mx-auto max-w-[1600px] px-4 pt-3.5 pb-0 space-y-3">
+          <div className="flex flex-wrap lg:flex-nowrap items-center justify-between gap-3">
+            {/* Left: Clean Brand Title & Live Index Ticker */}
+            <div className="flex flex-1 min-w-0 items-center gap-3">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-[#00B4D8]/45 bg-[#00B4D8]/15 text-[#38BDF8] shadow-[0_0_16px_rgba(0,180,216,0.18)]">
                 <Activity className="h-5 w-5" />
               </div>
-              <div>
-                <div className="flex items-center gap-2.5">
-                  <h1 className="text-sm sm:text-base font-semibold tracking-wide text-slate-100">
-                    NSE Options Pricing &amp; Portfolio Risk Terminal
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <h1 className="truncate text-sm sm:text-base font-semibold tracking-wide text-[#F1F5F9]">
+                    Indian F&amp;O Risk Terminal
                   </h1>
-                  <span className="hidden sm:inline-block rounded border border-slate-700 bg-slate-800/80 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
-                    BSM · r=6.80% · 252d
-                  </span>
                 </div>
-                <div className="mt-0.5 flex flex-wrap items-center gap-2 font-mono text-[11px] text-slate-400">
-                  <span>
-                    {symbol} Spot:{' '}
-                    <span className="text-cyan-300 font-semibold tabular-nums">
-                      ₹{liveSpot.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                <div className="mt-0.5 flex items-center gap-2.5 overflow-hidden whitespace-nowrap font-mono text-[11px] text-[#94A3B8] tabular-nums">
+                  <span className="shrink-0 font-medium text-[#F1F5F9]">
+                    {activeIndexMeta.display_name}{' '}
+                    <span className={`font-bold ${steadyDayColor}`}>
+                      ₹
+                      {liveSpot.toLocaleString('en-IN', {
+                        minimumFractionDigits: 2,
+                        maximumFractionDigits: 2,
+                      })}
                     </span>
                   </span>
-                  {analytics?.expiry_date && (
-                    <span className="rounded border border-cyan-500/35 bg-cyan-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-cyan-300">
-                      Expiry: {analytics.expiry_date}
-                    </span>
-                  )}
-                  {analytics?.data_source && (
-                    <span
-                      className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${
-                        analytics.data_source.toUpperCase().includes('NSE')
-                          ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-300'
-                          : 'border-amber-500/40 bg-amber-500/10 text-amber-300'
-                      }`}
-                    >
-                      {analytics.data_source}
+                  <span className={`shrink-0 font-semibold ${steadyDayColor}`}>
+                    {isPositive ? '▲ +' : '▼ '}
+                    {spotChange.toFixed(2)} ({isPositive ? '+' : ''}
+                    {spotChangePct.toFixed(2)}%)
+                  </span>
+                  {previousClose > 0 && (
+                    <span className="hidden md:inline shrink-0 text-[#94A3B8]">
+                      Prev Close: ₹
+                      {previousClose.toLocaleString('en-IN', {
+                        minimumFractionDigits: 2,
+                        maximumFractionDigits: 2,
+                      })}
                     </span>
                   )}
                 </div>
               </div>
             </div>
 
-            {/* Right Controls: Symbol Selector & FastAPI Connection Status Pill */}
-            <div className="flex flex-wrap items-center gap-2.5">
-              <div className="flex rounded-lg border border-slate-800 bg-slate-900/90 p-0.5 font-mono text-xs">
-                {(['NIFTY', 'BANKNIFTY'] as const).map((sym) => (
-                  <button
-                    key={sym}
-                    type="button"
-                    disabled={etlLoading}
-                    onClick={() => setSymbol(sym)}
-                    className={`rounded-md px-3 py-1.5 font-semibold transition cursor-pointer disabled:opacity-60 ${
-                      symbol === sym
-                        ? 'border border-cyan-500/40 bg-cyan-500/20 text-cyan-300'
-                        : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    {sym}{' '}
-                    <span className="text-[10px] font-normal opacity-75">
-                      ({NSE_LOT_SIZES[sym]})
-                    </span>
-                  </button>
-                ))}
+            {/* Right: Locked-Width 6-Index Selector, Expiry Dropdown, & Market Status */}
+            <div className="shrink-0 flex items-center gap-2.5">
+              {/* 6-Index Selector Dropdown */}
+              <div className="relative w-64 shrink-0 flex items-center">
+                <span className="pointer-events-none absolute left-2.5 w-8 text-center rounded bg-[#00B4D8] py-0.5 font-mono text-[10px] font-bold text-[#090B10]">
+                  {activeIndexMeta.exchange}
+                </span>
+                <select
+                  aria-label="Select Indian F&O Index"
+                  value={symbol}
+                  onChange={(e) => handleSymbolSwitch(e.target.value as IndexSymbol)}
+                  className="w-64 shrink-0 truncate whitespace-nowrap appearance-none rounded-lg border border-[#1E2538] bg-[#171D2B] pl-12 pr-8 py-1.5 font-mono text-xs font-semibold text-[#F1F5F9] tabular-nums hover:border-[#00B4D8]/70 focus:border-[#00B4D8] focus:ring-2 focus:ring-[#00B4D8]/35 focus:outline-none cursor-pointer"
+                >
+                  <optgroup label="NSE Indices" className="bg-[#111520] text-[#94A3B8]">
+                    {nseIndices.map((meta) => (
+                      <option
+                        key={meta.symbol}
+                        value={meta.symbol}
+                        className="bg-[#171D2B] text-[#F1F5F9]"
+                      >
+                        {formatIndexDropdownLabel(meta)}
+                      </option>
+                    ))}
+                  </optgroup>
+                  <optgroup label="BSE Indices" className="bg-[#111520] text-[#94A3B8]">
+                    {bseIndices.map((meta) => (
+                      <option
+                        key={meta.symbol}
+                        value={meta.symbol}
+                        className="bg-[#171D2B] text-[#F1F5F9]"
+                      >
+                        {formatIndexDropdownLabel(meta)}
+                      </option>
+                    ))}
+                  </optgroup>
+                </select>
+                <ChevronDown className="pointer-events-none absolute right-2.5 h-3.5 w-3.5 text-[#94A3B8]" />
               </div>
 
-              <div
-                className={`flex items-center gap-2 rounded-full border px-3 py-1 font-mono text-xs ${
-                  healthStatus === 'online'
-                    ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
-                    : healthStatus === 'checking'
-                      ? 'border-amber-500/35 bg-amber-500/10 text-amber-300'
-                      : 'border-rose-500/35 bg-rose-500/10 text-rose-300'
-                }`}
-              >
-                <span
-                  className={`h-2 w-2 rounded-full ${
-                    healthStatus === 'online'
-                      ? 'bg-emerald-400 animate-pulse'
-                      : healthStatus === 'checking'
-                        ? 'bg-amber-400'
-                        : 'bg-rose-500'
-                  }`}
-                />
-                {healthStatus === 'online'
-                  ? `API ONLINE · v${engineVersion}`
-                  : healthStatus === 'checking'
-                    ? 'CONNECTING...'
-                    : 'API OFFLINE'}
+              {/* Interactive Multi-Expiry Selector Dropdown */}
+              <div className="relative w-44 shrink-0 flex items-center">
+                <Calendar className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[#38BDF8]" />
+                <select
+                  aria-label="Select Option Expiry Date"
+                  value={activeExpiryValue}
+                  disabled={expiryOptions.length === 0}
+                  onChange={(e) => handleExpirySwitch(e.target.value)}
+                  className="w-44 shrink-0 truncate whitespace-nowrap appearance-none rounded-lg border border-[#1E2538] bg-[#171D2B] pl-8 pr-7 py-1.5 font-mono text-xs font-semibold text-[#F1F5F9] tabular-nums hover:border-[#00B4D8]/70 focus:border-[#00B4D8] focus:ring-2 focus:ring-[#00B4D8]/35 focus:outline-none disabled:opacity-60 cursor-pointer"
+                >
+                  {expiryOptions.length === 0 ? (
+                    <option value="" className="bg-[#171D2B] text-[#94A3B8]">
+                      Loading Expiry...
+                    </option>
+                  ) : (
+                    expiryOptions.map((exp) => (
+                      <option key={exp} value={exp} className="bg-[#171D2B] text-[#F1F5F9]">
+                        {exp}
+                      </option>
+                    ))
+                  )}
+                </select>
+                <ChevronDown className="pointer-events-none absolute right-2.5 h-3.5 w-3.5 text-[#94A3B8]" />
+              </div>
+
+              {/* Market Open / Settled Status Pill */}
+              <div className="w-[228px] shrink-0 flex flex-col items-center justify-center gap-0.5">
+                {wsConnected && marketStatus === 'OPEN' ? (
+                  <div
+                    className="w-full whitespace-nowrap flex items-center justify-center gap-1.5 rounded-full border border-[#00E5A0]/45 bg-[#00E5A0]/12 px-3 py-1 font-mono text-[11px] font-semibold text-[#00E5A0]"
+                    title="NSE / BSE Market Hours Active (09:15 AM – 03:30 PM IST)"
+                  >
+                    <span className="h-2 w-2 shrink-0 rounded-full bg-[#00E5A0]" />
+                    <span>Market Live</span>
+                  </div>
+                ) : (
+                  <div
+                    className="w-full whitespace-nowrap flex items-center justify-center gap-1.5 rounded-full border border-amber-500/35 bg-[#171D2B] px-3 py-1 font-mono text-[11px] font-medium text-amber-200/90"
+                    title="Official Closing Snapshot (Market Hours: Mon–Fri 09:15 AM – 03:30 PM IST)"
+                  >
+                    <span className="h-2 w-2 shrink-0 rounded-full bg-amber-400/80" />
+                    <span>Market Closed (3:30 PM IST)</span>
+                  </div>
+                )}
+                {analytics?.last_updated_ist && (
+                  <span
+                    className="w-full truncate text-center font-mono text-[10px] text-[#94A3B8] tabular-nums"
+                    title={`Latest exchange snapshot: ${analytics.last_updated_ist}`}
+                  >
+                    {analytics.last_updated_ist}
+                  </span>
+                )}
               </div>
             </div>
           </div>
@@ -360,15 +908,20 @@ export default function App() {
                 <button
                   key={tab.id}
                   type="button"
-                  onClick={() => setActiveTab(tab.id)}
-                  className={`flex items-center gap-2 border-b-2 px-4 py-2.5 text-xs font-semibold tracking-wide whitespace-nowrap transition cursor-pointer ${
+                  onClick={() => handleTabSwitch(tab.id)}
+                  className={`flex items-center gap-2 border-b-2 px-4 py-2.5 text-xs font-semibold tracking-wide whitespace-nowrap cursor-pointer ${
                     isActive
-                      ? 'border-cyan-400 text-cyan-300 bg-cyan-500/5'
-                      : 'border-transparent text-slate-400 hover:text-slate-200 hover:border-slate-700'
+                      ? 'border-[#00B4D8] text-[#F1F5F9] bg-[#00B4D8]/[0.09]'
+                      : 'border-transparent text-[#94A3B8] hover:text-[#F1F5F9] hover:border-[#1E2538]'
                   }`}
                 >
-                  <Icon className="h-3.5 w-3.5" />
-                  {tab.label}
+                  <Icon className={`h-3.5 w-3.5 ${isActive ? 'text-[#38BDF8]' : 'text-[#64748B]'}`} />
+                  <span>{tab.label}</span>
+                  {tab.id === 'portfolio' && legs.length > 0 && (
+                    <span className="rounded-full bg-[#00B4D8]/20 border border-[#00B4D8]/45 px-1.5 py-0.2 font-mono text-[10px] text-[#38BDF8]">
+                      {legs.length}
+                    </span>
+                  )}
                 </button>
               )
             })}
@@ -379,29 +932,71 @@ export default function App() {
       {/* Connection Alert Banner */}
       {errorBanner && (
         <div className="mx-auto max-w-[1600px] w-full px-4 pt-3">
-          <div className="flex items-center justify-between gap-3 rounded-lg border border-rose-500/40 bg-rose-950/40 px-4 py-2.5 text-xs text-rose-200">
+          <div className="flex items-center justify-between gap-3 rounded-lg border border-[#FF3B5C]/45 bg-[#FF3B5C]/12 px-4 py-2.5 text-xs text-[#F1F5F9]">
             <div className="flex items-center gap-2">
-              <AlertTriangle className="h-4 w-4 text-rose-400 shrink-0" />
+              <AlertTriangle className="h-4 w-4 text-[#FF3B5C] shrink-0" />
               <span>{errorBanner}</span>
             </div>
             <button
               type="button"
-              onClick={() => void runEtlAndSync(symbol, undefined, false)}
-              className="rounded border border-rose-400/40 px-2.5 py-1 font-mono text-[11px] hover:bg-rose-500/20 cursor-pointer"
+              onClick={() => setErrorBanner(null)}
+              className="rounded border border-[#FF3B5C]/45 px-2.5 py-1 font-mono text-[11px] hover:bg-[#FF3B5C]/20 cursor-pointer"
             >
-              Retry
+              Dismiss
             </button>
           </div>
         </div>
       )}
 
       {/* Active Workspace Tab Content */}
-      <main className="mx-auto max-w-[1600px] w-full flex-1 px-4 py-4">
+      <main className="mx-auto max-w-[1600px] w-full flex-1 px-4 pt-5 pb-6 overflow-visible">
         {activeTab === 'pricer' && (
           <OptionPricerTab
             symbol={symbol}
+            indexMeta={activeIndexMeta}
             form={pricerForm}
-            onChange={(patch) => setPricerForm((prev) => ({ ...prev, ...patch }))}
+            syntheticFuture={syntheticFuture}
+            timeToExpiryYears={timeToExpiryYears}
+            atmIvDecimal={atmIvDecimal}
+            strikesOi={analytics?.strikes_oi ?? []}
+            hasWhatIfOverrides={pricerHasOverrides}
+            onResetToLiveMarket={resetPricerToLiveMarket}
+            dteLocked={pricerDteLocked}
+            onChange={(patch, opts) => {
+              if (opts?.manualSpotLock) setPricerSpotLocked(true)
+              if (opts?.manualDteLock) setPricerDteLocked(true)
+              if (opts?.manualVolEdit) setPricerVolLocked(true)
+              setPricerForm((prev) => {
+                const next = { ...prev, ...patch }
+                const changedStrikeOrType =
+                  patch.strike !== undefined || patch.option_type !== undefined
+                if (
+                  changedStrikeOrType &&
+                  !opts?.manualVolEdit &&
+                  !pricerVolLocked &&
+                  next.market_price.trim() === ''
+                ) {
+                  const row = analytics?.strikes_oi?.find(
+                    (r) => r.strike_price === next.strike,
+                  )
+                  if (row) {
+                    const chainIv = next.option_type === 'CE' ? row.call_iv : row.put_iv
+                    if (chainIv > 0) {
+                      next.volatility = Number(chainIv.toFixed(4))
+                    }
+                  }
+                }
+                return next
+              })
+            }}
+            spotLocked={pricerSpotLocked}
+            onToggleSpotLock={() => {
+              setPricerSpotLocked((prev) => {
+                const next = !prev
+                if (!next) setPricerForm((f) => ({ ...f, spot: liveSpot }))
+                return next
+              })
+            }}
             greeks={greeksResult}
             loading={pricerLoading}
           />
@@ -410,13 +1005,37 @@ export default function App() {
         {activeTab === 'portfolio' && (
           <PortfolioVarTab
             symbol={symbol}
+            indexMeta={activeIndexMeta}
             portfolioSpot={portfolioSpot}
-            onSpotChange={setPortfolioSpot}
+            syntheticFuture={syntheticFuture}
+            defaultDaysToExpiry={Number((timeToExpiryYears * 365).toFixed(2))}
+            timeToExpiryYears={timeToExpiryYears}
+            activeExpiry={activeExpiryValue}
+            strikesOi={analytics?.strikes_oi ?? []}
+            confidenceLevel={confidenceLevel}
+            onConfidenceChange={setConfidenceLevel}
+            hasWhatIfOverrides={portfolioHasOverrides}
+            onResetToLiveMarket={resetPortfolioToLiveMarket}
+            onSpotChange={(nextSpot, manualLock) => {
+              if (manualLock) setPortfolioSpotLocked(true)
+              setPortfolioSpot(nextSpot)
+            }}
+            spotLocked={portfolioSpotLocked}
+            onToggleSpotLock={() => {
+              setPortfolioSpotLocked((prev) => {
+                const next = !prev
+                if (!next) setPortfolioSpot(liveSpot)
+                return next
+              })
+            }}
             annualVol={annualVol}
-            onAnnualVolChange={setAnnualVol}
+            onAnnualVolChange={(v) => {
+              setPortfolioVolLocked(true)
+              setAnnualVol(v)
+            }}
             legs={legs}
             onLegsChange={setLegs}
-            varResult={varResult}
+            strategyResult={strategyResult}
             loading={varLoading}
           />
         )}
@@ -424,18 +1043,50 @@ export default function App() {
         {activeTab === 'chain' && (
           <OptionChainTab
             symbol={symbol}
-            dte={etlDte}
-            onDteChange={setEtlDte}
+            indexMeta={activeIndexMeta}
             analytics={analytics}
             liveSpot={liveSpot}
-            livePolling={livePolling}
-            onToggleLivePolling={() => setLivePolling((prev) => !prev)}
-            lastTickTime={lastTickTime}
-            loading={etlLoading}
-            onRunEtl={() => void runEtlAndSync(symbol, undefined, true)}
+            previousClose={previousClose}
+            spotChange={spotChange}
+            spotChangePct={spotChangePct}
+            isPositive={isPositive}
+            onQuickTrade={handleQuickTrade}
           />
         )}
       </main>
+
+      {/* Quick-Trade Confirmation Toast */}
+      {toast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`fixed bottom-5 right-5 z-50 flex items-center gap-3 rounded-xl border bg-[#111520]/95 px-4 py-3 font-mono text-xs shadow-2xl backdrop-blur-md ${
+            toast.side === 'BUY'
+              ? 'border-[#00E5A0]/55 text-[#F1F5F9]'
+              : 'border-[#FF3B5C]/55 text-[#F1F5F9]'
+          }`}
+        >
+          <CheckCircle2
+            className={`h-4 w-4 shrink-0 ${
+              toast.side === 'BUY' ? 'text-[#00E5A0]' : 'text-[#FF3B5C]'
+            }`}
+          />
+          <div>
+            <div className="font-semibold">{toast.message}</div>
+            <div className="text-[10px] text-[#94A3B8]">Added to Portfolio &amp; Delta-Gamma VaR</div>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setToast(null)
+              setActiveTab('portfolio')
+            }}
+            className="ml-2 rounded-md bg-[#00B4D8] px-2.5 py-1 text-[11px] font-semibold text-[#090B10] hover:bg-[#38BDF8] cursor-pointer"
+          >
+            View Book →
+          </button>
+        </div>
+      )}
     </div>
   )
 }

@@ -1,21 +1,51 @@
 @import "tailwindcss";
 
+:root {
+  --bg-canvas: #090B10;
+  --bg-card: #111520;
+  --bg-elevated: #171D2B;
+  --border-subtle: #1E2538;
+  --accent-primary: #00B4D8;
+  --accent-primary-hover: #38BDF8;
+  --accent-quant: #A855F7;
+  --market-bull: #00E5A0;
+  --market-bear: #FF3B5C;
+  --itm-tint: rgba(56, 189, 248, 0.06);
+  --text-primary: #F1F5F9;
+  --text-secondary: #94A3B8;
+  --text-muted: #64748B;
+}
+
 @theme {
   --font-sans: "Inter", system-ui, -apple-system, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
 
-  --color-terminal-bg: #050810;
-  --color-terminal-panel: #0b1120;
-  --color-terminal-panel-alt: #0f172a;
-  --color-terminal-border: #1e293b;
-  --color-terminal-accent: #06b6d4;
+  --color-terminal-bg: #090B10;
+  --color-terminal-panel: #111520;
+  --color-terminal-panel-alt: #171D2B;
+  --color-terminal-border: #1E2538;
+  --color-terminal-accent: #00B4D8;
+  --color-terminal-quant: #A855F7;
+  --color-market-bull: #00E5A0;
+  --color-market-bear: #FF3B5C;
 }
 
 @layer base {
   body {
-    background-color: var(--color-terminal-bg);
-    color: #e2e8f0;
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
     font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  table,
+  th,
+  td,
+  input,
+  select,
+  .font-mono,
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
   }
 }
 
@@ -29,14 +59,14 @@
 }
 
 ::-webkit-scrollbar-track {
-  background: #070b14;
+  background: var(--bg-canvas);
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #1e293b;
+  background: var(--border-subtle);
   border-radius: 3px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #334155;
+  background: #2B3550;
 }

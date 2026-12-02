@@ -9,15 +9,51 @@ import pytest
 from fastapi.testclient import TestClient
 from scipy.stats import norm
 
+from app.index_config import INDEX_CONFIGS
 from app.main import app
-from app.quant_math import calculate_greeks
-from app.risk_engine import NSE_LOT_SIZES, evaluate_portfolio_risk
+from app.quant_math import (
+    black76_price,
+    calculate_black76_greeks,
+    compute_synthetic_future,
+    solve_black76_iv,
+)
+from app.risk_engine import (
+    NSE_LOT_SIZES,
+    RBI_REPO_RATE,
+    calculate_strategy_payoff_and_risk,
+    evaluate_portfolio_risk,
+)
 
 
 def test_nse_2026_lot_size_calibration() -> None:
-    """Verify 2026 NSE lot size constants for NIFTY (65) and BANKNIFTY (30)."""
-    assert NSE_LOT_SIZES["NIFTY"] == 65
-    assert NSE_LOT_SIZES["BANKNIFTY"] == 30
+    """Verify November 2026 lot size constants across all 6 NSE & BSE F&O indices."""
+    expected_lots = {
+        "NIFTY": 65,
+        "BANKNIFTY": 30,
+        "FINNIFTY": 60,
+        "MIDCPNIFTY": 120,
+        "SENSEX": 20,
+        "BANKEX": 30,
+    }
+    assert NSE_LOT_SIZES == expected_lots
+    assert INDEX_CONFIGS["MIDCPNIFTY"]["strike_step"] == 25
+    assert INDEX_CONFIGS["SENSEX"]["exchange"] == "BSE"
+    assert INDEX_CONFIGS["BANKEX"]["exchange"] == "BSE"
+
+
+def test_all_six_indices_portfolio_var_scaling() -> None:
+    """Verify 1-lot short straddle VaR scales accurately across FINNIFTY, MIDCPNIFTY, SENSEX, and BANKEX."""
+    for sym in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"):
+        spec = INDEX_CONFIGS[sym]
+        spot = float(spec["fallback_spot"])
+        lot = int(spec["lot_size"])
+        legs = [
+            {"strike": spot, "days_to_expiry": 7, "option_type": "CE", "quantity": -lot, "iv": 0.15},
+            {"strike": spot, "days_to_expiry": 7, "option_type": "PE", "quantity": -lot, "iv": 0.15},
+        ]
+        res = evaluate_portfolio_risk(legs, spot=spot, annual_vol=0.15, confidence_level=0.99)
+        assert res["gamma"] < 0.0
+        assert res["delta_gamma_var_inr"] > res["delta_normal_var_inr"]
 
 
 def test_single_leg_aggregation_and_fallback_iv() -> None:
@@ -34,11 +70,10 @@ def test_single_leg_aggregation_and_fallback_iv() -> None:
     ]
 
     result = evaluate_portfolio_risk(positions, spot=spot)
-    expected_leg = calculate_greeks(
-        S=spot,
+    expected_leg = calculate_black76_greeks(
+        F=spot,
         K=24200.0,
         T=14.0 / 365.0,
-        r=0.068,
         sigma=0.145,
         option_type="CE",
     )
@@ -131,3 +166,208 @@ def test_risk_engine_validation_errors() -> None:
         evaluate_portfolio_risk([{"strike": 24000, "days_to_expiry": 7, "option_type": "CE", "quantity": 65}], spot=-1.0)
     with pytest.raises(ValueError):
         evaluate_portfolio_risk([], spot=24000.0, confidence_level=1.05)
+
+
+def test_black76_atm_symmetry_synthetic_forward_and_iv_solver() -> None:
+    """Verify Black-76 ATM symmetry (Call Delta ~0.50, Put Delta ~-0.50, symmetric Vega/Gamma/Theta) & Brent IV."""
+    chain_quotes = [
+        {"strike_price": 25850.0, "call_ltp": 198.40, "put_ltp": 116.20},
+        {"strike_price": 25900.0, "call_ltp": 166.10, "put_ltp": 133.90},
+        {"strike_price": 25950.0, "call_ltp": 138.00, "put_ltp": 155.80},
+    ]
+    # Minimum |C - P| is at 25950 (|138.0 - 155.8| = 17.8 < 32.2 at 25900):
+    # F = 25950 + 138.0 - 155.8 = 25932.20
+    syn_f = compute_synthetic_future(spot_price=25893.25, strike_quotes=chain_quotes)
+    assert syn_f == 25932.20
+
+    # Fallback to spot_price when ATM quotes are missing
+    assert compute_synthetic_future(spot_price=25893.25, strike_quotes=[]) == 25893.25
+
+    # Exact ATM on forward (F == K == 25900, T = 5 days, sigma = 14.8%)
+    f_atm = 25900.0
+    k_atm = 25900.0
+    t_years = 5.0 / 365.0
+    sigma = 0.148
+    ce = calculate_black76_greeks(F=f_atm, K=k_atm, T=t_years, sigma=sigma, option_type="CE")
+    pe = calculate_black76_greeks(F=f_atm, K=k_atm, T=t_years, sigma=sigma, option_type="PE")
+
+    assert round(ce["delta"], 2) == 0.50
+    assert round(pe["delta"], 2) == -0.50
+    assert math.isclose(ce["delta"] - pe["delta"], 1.0, rel_tol=1e-12)
+    assert math.isclose(ce["price"], pe["price"], rel_tol=1e-12)
+    assert math.isclose(ce["gamma"], pe["gamma"], rel_tol=1e-12)
+    assert math.isclose(ce["vega"], pe["vega"], rel_tol=1e-12)
+    assert math.isclose(ce["theta"], pe["theta"], rel_tol=1e-12)
+    assert ce["theta"] < 0.0
+    assert ce["vega"] > 0.0
+
+    # Brent Black-76 IV solver round-trips exact sigma and rejects deep ITM <= intrinsic + 0.05
+    otm_call_px = black76_price(F=25932.20, K=26100.0, T=t_years, sigma=0.1425, option_type="CE")
+    solved_ce = solve_black76_iv(otm_call_px, F=25932.20, K=26100.0, T=t_years, option_type="CE")
+    assert solved_ce is not None and math.isclose(solved_ce, 0.1425, abs_tol=1e-6)
+
+    otm_put_px = black76_price(F=25932.20, K=25700.0, T=t_years, sigma=0.1560, option_type="PE")
+    solved_pe = solve_black76_iv(otm_put_px, F=25932.20, K=25700.0, T=t_years, option_type="PE")
+    assert solved_pe is not None and math.isclose(solved_pe, 0.1560, abs_tol=1e-6)
+
+    # Deep ITM Call priced at or below intrinsic + 0.05 returns None cleanly
+    deep_itm_intrinsic = 25932.20 - 25000.0
+    assert solve_black76_iv(deep_itm_intrinsic + 0.02, F=25932.20, K=25000.0, T=t_years, option_type="CE") is None
+
+
+def test_strategy_payoff_breakevens_stt_convexity_addon_sebi_margin_and_stress_matrix() -> None:
+    """Verify multi-leg breakevens (raw & net of STT/brokerage), VaR convexity addon, SEBI margin, & 7x3 stress grid."""
+    assert RBI_REPO_RATE == 0.055
+    spot = 25800.0
+    forward = 25820.0
+    t_years = 6.0 / 365.0
+    lot = NSE_LOT_SIZES["NIFTY"]  # 65
+
+    # 1. Bull Call Spread: BUY 25800 CE @ 180, SELL 26000 CE @ 80 (Net debit = 100/u = ₹6,500)
+    # Live LTPs moved to 195 and 85 -> Unrealized MTM = (195-180)*65 + (85-80)*(-65) = +975 - 325 = +₹650
+    bull_call_legs = [
+        {
+            "strike": 25800.0,
+            "option_type": "CE",
+            "signed_qty": lot,
+            "entry_price": 180.0,
+            "live_ltp": 195.0,
+            "iv": 0.145,
+        },
+        {
+            "strike": 26000.0,
+            "option_type": "CE",
+            "signed_qty": -lot,
+            "entry_price": 80.0,
+            "live_ltp": 85.0,
+            "iv": 0.140,
+        },
+    ]
+    spread_res = calculate_strategy_payoff_and_risk(
+        legs=bull_call_legs,
+        spot=spot,
+        forward=forward,
+        T=t_years,
+        confidence_level=0.99,
+        annual_vol=0.145,
+    )
+    assert spread_res["unrealized_mtm_pnl"] == 650.0
+    # Raw max profit = (200 - 100) * 65 = +6500; Raw max loss = -100 * 65 = -6500; Raw BEP = 25900.0
+    assert math.isclose(spread_res["max_profit"], 6500.0, abs_tol=1e-2)
+    assert math.isclose(spread_res["max_loss"], -6500.0, abs_tol=1e-2)
+    assert spread_res["unlimited_profit"] is False
+    assert spread_res["unlimited_loss"] is False
+    assert len(spread_res["breakeven_points"]) == 1
+    assert math.isclose(spread_res["breakeven_points"][0], 25900.0, abs_tol=0.05)
+
+    # Sell-side STT = 0.15% * (80 * 65) = ₹7.80; Brokerage = 2 * ₹20 = ₹40.00 -> Total statutory = ₹47.80
+    expected_stt = round(80.0 * 65 * 0.0015, 2)
+    assert spread_res["sell_stt_inr"] == expected_stt
+    assert spread_res["brokerage_inr"] == 40.0
+    assert spread_res["total_statutory_costs"] == round(expected_stt + 40.0, 2)
+    # Net BEP shifts higher by 47.80 / 65 = 0.74 pts -> 25900.74
+    expected_net_bep = 25900.0 + (spread_res["total_statutory_costs"] / 65.0)
+    assert math.isclose(spread_res["net_breakeven_points"][0], expected_net_bep, abs_tol=0.05)
+    assert spread_res["upfront_buyer_premium"] == 180.0 * 65
+
+    # 2. Short 1-Lot ATM Straddle: verify 95% vs 99% VaR, positive gamma_var_addon, expiry ELM, & 7x3 Stress Matrix
+    straddle_legs = [
+        {
+            "strike": 25800.0,
+            "option_type": "CE",
+            "signed_qty": -lot,
+            "entry_price": 175.0,
+            "live_ltp": 175.0,
+            "iv": 0.148,
+        },
+        {
+            "strike": 25800.0,
+            "option_type": "PE",
+            "signed_qty": -lot,
+            "entry_price": 165.0,
+            "live_ltp": 165.0,
+            "iv": 0.148,
+        },
+    ]
+    var_95 = calculate_strategy_payoff_and_risk(
+        legs=straddle_legs,
+        spot=spot,
+        forward=25800.0,
+        T=t_years,
+        confidence_level=0.95,
+        annual_vol=0.148,
+        is_expiry_day=False,
+    )
+    var_99_exp = calculate_strategy_payoff_and_risk(
+        legs=straddle_legs,
+        spot=spot,
+        forward=25800.0,
+        T=t_years,
+        confidence_level=0.99,
+        annual_vol=0.148,
+        is_expiry_day=True,
+    )
+    assert var_95["net_gamma"] < 0.0
+    assert var_95["gamma_var_addon"] > 0.0
+    assert var_95["delta_gamma_var"] > var_95["delta_normal_var"]
+    assert var_99_exp["delta_gamma_var"] > var_95["delta_gamma_var"]
+    # Expiry-day SEBI margin (14% SPAN + 4% ELM) strictly exceeds normal-day margin (12% SPAN + 2% ELM)
+    assert var_99_exp["estimated_sebi_margin"] > var_95["estimated_sebi_margin"]
+
+    # Two breakevens on Short Straddle (25800 - 340 = 25460, 25800 + 340 = 26140), tightened by STT + brokerage
+    assert len(var_95["breakeven_points"]) == 2
+    assert math.isclose(var_95["breakeven_points"][0], 25460.0, abs_tol=0.1)
+    assert math.isclose(var_95["breakeven_points"][1], 26140.0, abs_tol=0.1)
+    assert var_95["net_breakeven_points"][0] > var_95["breakeven_points"][0]
+    assert var_95["net_breakeven_points"][1] < var_95["breakeven_points"][1]
+
+    # 2D Stress Matrix: 3 IV rows (-4.0, 0.0, +4.0) x 7 Spot columns (-3%..+3%)
+    matrix = var_95["stress_matrix"]
+    assert len(matrix) == 3
+    assert [row["iv_shock_pts"] for row in matrix] == [-4.0, 0.0, 4.0]
+    for row in matrix:
+        assert len(row["cells"]) == 7
+    # At (0% spot, 0.0 IV), P&L equals unrealized_mtm_pnl (0.0); +4% IV spike hurts short straddle; -4% IV crush helps
+    pnl_neg_iv = matrix[0]["cells"][3]["pnl_inr"]  # -4.0% IV, 0% spot
+    pnl_zero = matrix[1]["cells"][3]["pnl_inr"]    #  0.0% IV, 0% spot
+    pnl_pos_iv = matrix[2]["cells"][3]["pnl_inr"]  # +4.0% IV, 0% spot
+    assert pnl_zero == 0.0
+    assert pnl_neg_iv > 0.0
+    assert pnl_pos_iv < 0.0
+    # Large ±3% spot tail shock hurts short straddle at constant IV
+    assert matrix[1]["cells"][0]["pnl_inr"] < 0.0
+    assert matrix[1]["cells"][6]["pnl_inr"] < 0.0
+
+    # 3. FastAPI /risk/strategy-payoff & /pricing/greeks (5.50% BSM inspection mode) round-trip
+    client = TestClient(app)
+    api_resp = client.post(
+        "/risk/strategy-payoff",
+        json={
+            "spot": spot,
+            "forward": 25800.0,
+            "T": t_years,
+            "confidence_level": 0.99,
+            "annual_vol": 0.148,
+            "legs": straddle_legs,
+        },
+    )
+    assert api_resp.status_code == 200
+    api_data = api_resp.json()
+    assert api_data["gamma_var_addon"] > 0.0
+    assert len(api_data["stress_matrix"]) == 3
+
+    bsm_resp = client.post(
+        "/pricing/greeks",
+        json={
+            "spot": spot,
+            "strike": 25800.0,
+            "days_to_expiry": 6,
+            "volatility": 0.148,
+            "pricing_model": "bsm",
+            "option_type": "CE",
+        },
+    )
+    assert bsm_resp.status_code == 200
+    assert bsm_resp.json()["rho"] > 0.0
+
+
