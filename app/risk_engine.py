@@ -18,20 +18,247 @@ from app.index_config import INDEX_CONFIGS
 from app.quant_math import (
     DEFAULT_RISK_FREE_RATE,
     OptionType,
+    _norm_cdf,
+    _norm_pdf,
     black76_price,
     calculate_black76_greeks,
-    calculate_greeks,
     compute_synthetic_future,
     solve_black76_iv,
+    solve_bsm_iv,
 )
 
 TRADING_DAYS_PER_YEAR: float = 252.0
 CALENDAR_DAYS_PER_YEAR: float = 365.0
 DEFAULT_ANNUAL_VOL: float = 0.145
+DEFAULT_DIVIDEND_YIELD: float = 0.012
 DEFAULT_CONFIDENCE_LEVEL: float = 0.99
 RBI_REPO_RATE: float = 0.055  # 5.50% RBI repo benchmark reference for BSM inspection mode
+
+
+def _normalize_option_type(option_type: str) -> OptionType:
+    """Validate and normalize option type ('CE' or 'PE')."""
+    clean = option_type.strip().upper() if isinstance(option_type, str) else ""
+    if clean == "CE":
+        return "CE"
+    if clean == "PE":
+        return "PE"
+    raise ValueError(f"Unsupported option_type '{option_type}'. Expected 'CE' or 'PE'.")
+
+
+def calculate_black_scholes(
+    S: float,
+    K: float,
+    T: float,
+    r: float,
+    sigma: float,
+    option_type: OptionType = "CE",
+) -> dict[str, float]:
+    """Standard 1973 Black-Scholes European option pricing & Greeks (strictly ``q = 0``).
+
+    Textbook formulas:
+        - ``d1 = (ln(S / K) + (r + 0.5 * sigma^2) * T) / (sigma * sqrt(T))``
+        - ``d2 = d1 - sigma * sqrt(T)``
+        - Call: ``S * N(d1) - K * exp(-r * T) * N(d2)``
+        - Put:  ``K * exp(-r * T) * N(-d2) - S * N(-d1)``
+    """
+    if S <= 0.0:
+        raise ValueError(f"Spot price S must be strictly positive, got {S}.")
+    if K <= 0.0:
+        raise ValueError(f"Strike price K must be strictly positive, got {K}.")
+    opt = _normalize_option_type(option_type)
+
+    if T <= 0.0:
+        intrinsic = max(S - K, 0.0) if opt == "CE" else max(K - S, 0.0)
+        delta = (1.0 if S > K else 0.0) if opt == "CE" else (-1.0 if S < K else 0.0)
+        return {
+            "price": float(intrinsic),
+            "delta": float(delta),
+            "gamma": 0.0,
+            "theta": 0.0,
+            "vega": 0.0,
+            "rho": 0.0,
+        }
+
+    discount_r = math.exp(-r * T)
+    pv_strike = K * discount_r
+
+    if sigma <= 0.0:
+        if opt == "CE" and S > pv_strike:
+            return {
+                "price": float(S - pv_strike),
+                "delta": 1.0,
+                "gamma": 0.0,
+                "theta": float((-r * pv_strike) / 365.0),
+                "vega": 0.0,
+                "rho": float((T * pv_strike) / 100.0),
+            }
+        if opt == "PE" and pv_strike > S:
+            return {
+                "price": float(pv_strike - S),
+                "delta": -1.0,
+                "gamma": 0.0,
+                "theta": float((r * pv_strike) / 365.0),
+                "vega": 0.0,
+                "rho": float((-T * pv_strike) / 100.0),
+            }
+        return {
+            "price": 0.0,
+            "delta": 0.0,
+            "gamma": 0.0,
+            "theta": 0.0,
+            "vega": 0.0,
+            "rho": 0.0,
+        }
+
+    sqrt_t = math.sqrt(T)
+    d1 = (math.log(S / K) + (r + 0.5 * sigma**2) * T) / (sigma * sqrt_t)
+    d2 = d1 - sigma * sqrt_t
+    pdf_d1 = _norm_pdf(d1)
+
+    if opt == "CE":
+        cdf_d1 = _norm_cdf(d1)
+        cdf_d2 = _norm_cdf(d2)
+        price = float(S * cdf_d1 - K * math.exp(-r * T) * cdf_d2)
+        delta = cdf_d1
+        theta_annual = -(S * pdf_d1 * sigma) / (2.0 * sqrt_t) - r * pv_strike * cdf_d2
+        rho = (T * pv_strike * cdf_d2) / 100.0
+    else:
+        cdf_neg_d1 = _norm_cdf(-d1)
+        cdf_neg_d2 = _norm_cdf(-d2)
+        price = float(K * math.exp(-r * T) * cdf_neg_d2 - S * cdf_neg_d1)
+        delta = -cdf_neg_d1
+        theta_annual = -(S * pdf_d1 * sigma) / (2.0 * sqrt_t) + r * pv_strike * cdf_neg_d2
+        rho = -(T * pv_strike * cdf_neg_d2) / 100.0
+
+    gamma = pdf_d1 / (S * sigma * sqrt_t)
+    vega = (S * pdf_d1 * sqrt_t) / 100.0
+    theta = theta_annual / 365.0
+
+    return {
+        "price": float(price),
+        "delta": float(delta),
+        "gamma": float(gamma),
+        "theta": float(theta),
+        "vega": float(vega),
+        "rho": float(rho),
+    }
+
+
+def calculate_merton_bsm(
+    S: float,
+    K: float,
+    T: float,
+    r: float,
+    q: float,
+    sigma: float,
+    option_type: OptionType = "CE",
+) -> dict[str, float]:
+    """Merton (1973) continuous dividend yield European option pricing & Greeks (``q >= 0``).
+
+    Textbook formulas:
+        - ``d1 = (ln(S / K) + (r - q + 0.5 * sigma^2) * T) / (sigma * sqrt(T))``
+        - ``d2 = d1 - sigma * sqrt(T)``
+        - Call: ``S * exp(-q * T) * N(d1) - K * exp(-r * T) * N(d2)``
+        - Put:  ``K * exp(-r * T) * N(-d2) - S * exp(-q * T) * N(-d1)``
+    """
+    if S <= 0.0:
+        raise ValueError(f"Spot price S must be strictly positive, got {S}.")
+    if K <= 0.0:
+        raise ValueError(f"Strike price K must be strictly positive, got {K}.")
+    opt = _normalize_option_type(option_type)
+
+    if T <= 0.0:
+        intrinsic = max(S - K, 0.0) if opt == "CE" else max(K - S, 0.0)
+        delta = (1.0 if S > K else 0.0) if opt == "CE" else (-1.0 if S < K else 0.0)
+        return {
+            "price": float(intrinsic),
+            "delta": float(delta),
+            "gamma": 0.0,
+            "theta": 0.0,
+            "vega": 0.0,
+            "rho": 0.0,
+        }
+
+    discount_r = math.exp(-r * T)
+    discount_q = math.exp(-q * T)
+    pv_spot = S * discount_q
+    pv_strike = K * discount_r
+
+    if sigma <= 0.0:
+        if opt == "CE" and pv_spot > pv_strike:
+            return {
+                "price": float(pv_spot - pv_strike),
+                "delta": float(discount_q),
+                "gamma": 0.0,
+                "theta": float((q * pv_spot - r * pv_strike) / 365.0),
+                "vega": 0.0,
+                "rho": float((T * pv_strike) / 100.0),
+            }
+        if opt == "PE" and pv_strike > pv_spot:
+            return {
+                "price": float(pv_strike - pv_spot),
+                "delta": float(-discount_q),
+                "gamma": 0.0,
+                "theta": float((r * pv_strike - q * pv_spot) / 365.0),
+                "vega": 0.0,
+                "rho": float((-T * pv_strike) / 100.0),
+            }
+        return {
+            "price": 0.0,
+            "delta": 0.0,
+            "gamma": 0.0,
+            "theta": 0.0,
+            "vega": 0.0,
+            "rho": 0.0,
+        }
+
+    sqrt_t = math.sqrt(T)
+    d1 = (math.log(S / K) + (r - q + 0.5 * sigma**2) * T) / (sigma * sqrt_t)
+    d2 = d1 - sigma * sqrt_t
+    pdf_d1 = _norm_pdf(d1)
+
+    if opt == "CE":
+        cdf_d1 = _norm_cdf(d1)
+        cdf_d2 = _norm_cdf(d2)
+        price = float(S * math.exp(-q * T) * cdf_d1 - K * math.exp(-r * T) * cdf_d2)
+        delta = discount_q * cdf_d1
+        theta_annual = (
+            -(pv_spot * pdf_d1 * sigma) / (2.0 * sqrt_t)
+            - r * pv_strike * cdf_d2
+            + q * pv_spot * cdf_d1
+        )
+        rho = (T * pv_strike * cdf_d2) / 100.0
+    else:
+        cdf_neg_d1 = _norm_cdf(-d1)
+        cdf_neg_d2 = _norm_cdf(-d2)
+        price = float(K * math.exp(-r * T) * cdf_neg_d2 - S * math.exp(-q * T) * cdf_neg_d1)
+        delta = -discount_q * cdf_neg_d1
+        theta_annual = (
+            -(pv_spot * pdf_d1 * sigma) / (2.0 * sqrt_t)
+            + r * pv_strike * cdf_neg_d2
+            - q * pv_spot * cdf_neg_d1
+        )
+        rho = -(T * pv_strike * cdf_neg_d2) / 100.0
+
+    gamma = (discount_q * pdf_d1) / (S * sigma * sqrt_t)
+    vega = (pv_spot * pdf_d1 * sqrt_t) / 100.0
+    theta = theta_annual / 365.0
+
+    return {
+        "price": float(price),
+        "delta": float(delta),
+        "gamma": float(gamma),
+        "theta": float(theta),
+        "vega": float(vega),
+        "rho": float(rho),
+    }
 OPTION_SELL_STT_RATE: float = 0.0015  # 0.15% STT on sell-side option premium
+NSE_TXN_CHARGE_RATE: float = 0.0003503  # ~0.03503% NSE exchange transaction charge on premium
+SEBI_TURNOVER_FEE_RATE: float = 0.000001  # ₹10 per crore (0.0001%) SEBI turnover fee on premium
+BUY_STAMP_DUTY_RATE: float = 0.00003  # 0.003% stamp duty on buy-side option premium
+GST_RATE: float = 0.18  # 18% GST on (brokerage + NSE transaction charges + SEBI turnover fee)
 BROKERAGE_PER_ORDER_INR: float = 20.0  # Standard ₹20 flat brokerage per executed order
+OPPOSING_SHORT_LEG_MARGIN_OFFSET: float = 0.40  # ~40% SPAN+Exposure add-on on opposing short straddle/strangle leg
 STRESS_SPOT_SHOCKS: tuple[float, ...] = (-0.03, -0.02, -0.01, 0.0, 0.01, 0.02, 0.03)
 STRESS_IV_SHOCKS: tuple[float, ...] = (-4.0, 0.0, 4.0)
 
@@ -75,6 +302,7 @@ class PortfolioRiskSummary(BaseModel):
     confidence_level: float
     delta_normal_var_inr: float
     delta_gamma_var_inr: float
+    full_reval_var_inr: float = 0.0
 
 
 def _extract_leg_parameters(
@@ -171,13 +399,12 @@ def _resolve_spot(
 def evaluate_portfolio_risk(
     positions: Sequence[Mapping[str, Any] | OptionPosition],
     spot: float | None = None,
-    risk_free_rate: float = DEFAULT_RISK_FREE_RATE,
+    risk_free_rate: float = RBI_REPO_RATE,
     annual_vol: float = DEFAULT_ANNUAL_VOL,
     confidence_level: float = DEFAULT_CONFIDENCE_LEVEL,
     synthetic_future: float | None = None,
 ) -> dict[str, float]:
     """Evaluate portfolio mark-to-market INR value, net Black-76 Greeks, and 1-day parametric VaR."""
-    _ = risk_free_rate
     if annual_vol < 0.0:
         raise ValueError(f"annual_vol cannot be negative, got {annual_vol}.")
     if not (0.0 < confidence_level < 1.0):
@@ -196,6 +423,7 @@ def evaluate_portfolio_risk(
     theta_daily_inr = 0.0
     vega_1pct_inr = 0.0
     rho_1pct_inr = 0.0
+    evaluated_legs: list[tuple[float, float, OptionType, float, float, float]] = []
 
     for pos in positions:
         strike, time_to_expiry, option_type, quantity, sigma = _extract_leg_parameters(
@@ -207,13 +435,16 @@ def evaluate_portfolio_risk(
             T=time_to_expiry,
             sigma=sigma,
             option_type=option_type,
+            r=risk_free_rate,
         )
-        mtm_value_inr += greeks["price"] * quantity
+        theo_px = float(greeks["price"])
+        mtm_value_inr += theo_px * quantity
         net_delta += greeks["delta"] * quantity
         net_gamma += greeks["gamma"] * quantity
         theta_daily_inr += greeks["theta"] * quantity
         vega_1pct_inr += greeks["vega"] * quantity
         rho_1pct_inr += greeks["rho"] * quantity
+        evaluated_legs.append((strike, time_to_expiry, option_type, quantity, sigma, theo_px))
 
     daily_vol = float(annual_vol) / math.sqrt(TRADING_DAYS_PER_YEAR)
     z_score = abs(float(norm.ppf(confidence_level)))
@@ -224,6 +455,18 @@ def evaluate_portfolio_risk(
     pnl_up = net_delta * expected_shock + 0.5 * net_gamma * (expected_shock**2)
     pnl_down = net_delta * (-expected_shock) + 0.5 * net_gamma * ((-expected_shock) ** 2)
     delta_gamma_var_inr = max(0.0, -pnl_up, -pnl_down)
+
+    f_up = max(1.0, forward_val + expected_shock)
+    f_down = max(1.0, forward_val - expected_shock)
+    reval_up = sum(
+        (black76_price(f_up, k, t_e, sig, opt, r=risk_free_rate) - base_px) * qty
+        for k, t_e, opt, qty, sig, base_px in evaluated_legs
+    )
+    reval_down = sum(
+        (black76_price(f_down, k, t_e, sig, opt, r=risk_free_rate) - base_px) * qty
+        for k, t_e, opt, qty, sig, base_px in evaluated_legs
+    )
+    full_reval_var_inr = max(0.0, -reval_up, -reval_down)
 
     return {
         "spot": float(spot_val),
@@ -238,6 +481,7 @@ def evaluate_portfolio_risk(
         "confidence_level": float(confidence_level),
         "delta_normal_var_inr": float(delta_normal_var_inr),
         "delta_gamma_var_inr": float(delta_gamma_var_inr),
+        "full_reval_var_inr": float(full_reval_var_inr),
     }
 
 
@@ -427,24 +671,36 @@ def calculate_strategy_payoff_and_risk(
     unrealized_mtm_pnl = sum((l["live_ltp"] - l["entry_price"]) * l["signed_qty"] for l in parsed_legs)
     mtm_value_inr = sum(l["live_ltp"] * l["signed_qty"] for l in parsed_legs)
 
-    # Statutory Costs & Estimated 2026 SEBI Short Index Margin
+    # Complete Indian F&O Statutory Charges & Approx. NSE Clearing Margin (SPAN + Exposure)
     upfront_buyer_premium = sum(
         l["entry_price"] * l["signed_qty"] for l in parsed_legs if l["signed_qty"] > 0.0
     )
     short_premium_collected = sum(
         l["entry_price"] * abs(l["signed_qty"]) for l in parsed_legs if l["signed_qty"] < 0.0
     )
-    sell_stt_inr = sum(
-        l["entry_price"] * abs(l["signed_qty"]) * OPTION_SELL_STT_RATE
-        for l in parsed_legs
-        if l["signed_qty"] < 0.0
-    )
-    brokerage_inr = BROKERAGE_PER_ORDER_INR * float(len(parsed_legs))
-    total_statutory_costs = sell_stt_inr + brokerage_inr
+    total_premium_turnover = upfront_buyer_premium + short_premium_collected
 
-    # SPAN (~12% notional) + ELM (2% normal, rising +4% on expiry day; spread offset when hedged)
+    sell_stt_inr = short_premium_collected * OPTION_SELL_STT_RATE
+    nse_txn_charges_inr = total_premium_turnover * NSE_TXN_CHARGE_RATE
+    sebi_turnover_fee_inr = total_premium_turnover * SEBI_TURNOVER_FEE_RATE
+    stamp_duty_inr = upfront_buyer_premium * BUY_STAMP_DUTY_RATE
+    brokerage_inr = BROKERAGE_PER_ORDER_INR * float(len(parsed_legs))
+    gst_inr = GST_RATE * (brokerage_inr + nse_txn_charges_inr + sebi_turnover_fee_inr)
+    total_statutory_costs = (
+        sell_stt_inr
+        + brokerage_inr
+        + nse_txn_charges_inr
+        + sebi_turnover_fee_inr
+        + stamp_duty_inr
+        + gst_inr
+    )
+
+    # Approx. NSE Clearing Margin (SPAN ~12% + ELM 2% normal; 14% SPAN + 4% ELM on expiry day)
+    # Short Straddle / Strangle hedge benefit: primary short leg carries full SPAN + ELM, while opposing
+    # short leg on the same underlying receives ~40% exposure/spread add-on instead of unhedged double margin.
     span_rate = 0.14 if expiry_day_flag else 0.12
     elm_rate = 0.04 if expiry_day_flag else 0.02
+    combined_naked_rate = span_rate + elm_rate
 
     short_ce_legs = [l for l in parsed_legs if l["option_type"] == "CE" and l["signed_qty"] < 0.0]
     long_ce_legs = [l for l in parsed_legs if l["option_type"] == "CE" and l["signed_qty"] > 0.0]
@@ -461,11 +717,13 @@ def calculate_strategy_payoff_and_risk(
     naked_pe_qty = max(0.0, short_pe_qty - long_pe_qty)
     hedged_pe_qty = min(short_pe_qty, long_pe_qty)
 
-    # Naked short SPAN (opposing short leg receives standard SPAN portfolio offset) + ELM on short notional
     primary_naked_qty = max(naked_ce_qty, naked_pe_qty)
     secondary_naked_qty = min(naked_ce_qty, naked_pe_qty)
-    naked_span_inr = spot_val * (primary_naked_qty * span_rate + secondary_naked_qty * span_rate * 0.35)
-    naked_elm_inr = spot_val * (naked_ce_qty + naked_pe_qty) * elm_rate
+    primary_leg_margin_inr = spot_val * primary_naked_qty * combined_naked_rate
+    opposing_leg_addon_inr = (
+        spot_val * secondary_naked_qty * combined_naked_rate * OPPOSING_SHORT_LEG_MARGIN_OFFSET
+    )
+    naked_short_margin_inr = primary_leg_margin_inr + opposing_leg_addon_inr
 
     # Hedged credit/iron-condor spread margin: strike spread risk + ELM on short leg
     ce_spread_width = 0.0
@@ -484,10 +742,10 @@ def calculate_strategy_payoff_and_risk(
         + hedged_pe_qty * pe_spread_width
         + spot_val * (hedged_ce_qty + hedged_pe_qty) * elm_rate
     )
-    short_margin_inr = naked_span_inr + naked_elm_inr + hedged_margin_inr
-    estimated_sebi_margin = short_margin_inr + upfront_buyer_premium
+    short_margin_inr = naked_short_margin_inr + hedged_margin_inr
+    estimated_nse_margin = short_margin_inr + upfront_buyer_premium
 
-    # Volatility & Parametric 1D Delta-Normal vs Delta-Gamma VaR
+    # Volatility, Quantile-Move VaR (Delta-Normal & Delta-Gamma), & Full Black-76 Revaluation Loss
     eff_annual_vol = (
         float(annual_vol)
         if annual_vol > 0.0
@@ -506,6 +764,38 @@ def calculate_strategy_payoff_and_risk(
     pnl_down = net_delta * (-expected_shock) + 0.5 * net_gamma * (expected_shock**2)
     delta_gamma_var = max(0.0, -pnl_up, -pnl_down)
     gamma_var_addon = delta_gamma_var - delta_normal_var
+
+    f_shock_up = max(1.0, (spot_val + expected_shock) + forward_basis)
+    f_shock_down = max(1.0, (spot_val - expected_shock) + forward_basis)
+    reval_pnl_up = sum(
+        (
+            black76_price(
+                F=f_shock_up,
+                K=l["strike"],
+                T=l["T"],
+                sigma=l["iv"],
+                option_type=l["option_type"],
+            )
+            - l["theo_price"]
+        )
+        * l["signed_qty"]
+        for l in parsed_legs
+    )
+    reval_pnl_down = sum(
+        (
+            black76_price(
+                F=f_shock_down,
+                K=l["strike"],
+                T=l["T"],
+                sigma=l["iv"],
+                option_type=l["option_type"],
+            )
+            - l["theo_price"]
+        )
+        * l["signed_qty"]
+        for l in parsed_legs
+    )
+    full_reval_var = max(0.0, -reval_pnl_up, -reval_pnl_down)
 
     expected_move_1sigma = spot_val * eff_annual_vol * math.sqrt(max(base_t, 0.0))
 
@@ -568,16 +858,21 @@ def calculate_strategy_payoff_and_risk(
         unlimited_profit = False
         unlimited_loss = False
 
-    # 97-point chart series across ±12% spot for smooth Recharts payoff + T+0 rendering
-    chart_steps = 96
-    chart_step_sz = (max_grid - min_grid) / float(chart_steps)
+    # Snapped round-step chart series (500-pt or 1,000-pt clean boundaries) for Recharts payoff + T+0 rendering
+    raw_half_span = max(spot_val * 0.08, expected_move_1sigma * 2.2, 1000.0)
+    axis_step = 500.0 if raw_half_span <= 2500.0 else 1000.0
+    chart_min = max(axis_step, math.floor((spot_val - raw_half_span) / axis_step) * axis_step)
+    chart_max = math.ceil((spot_val + raw_half_span) / axis_step) * axis_step
+    chart_steps = 100
+    chart_step_sz = (chart_max - chart_min) / float(chart_steps)
     chart_spots = sorted(
         {
-            round(min_grid + i * chart_step_sz, 2)
+            round(chart_min + i * chart_step_sz, 2)
             for i in range(chart_steps + 1)
         }
         | {round(spot_val, 2)}
-        | {round(l["strike"], 2) for l in parsed_legs if min_grid <= l["strike"] <= max_grid}
+        | {round(b, 2) for b in net_breakeven_points if chart_min <= b <= chart_max}
+        | {round(l["strike"], 2) for l in parsed_legs if chart_min <= l["strike"] <= chart_max}
     )
     payoff_curve = [
         {
@@ -647,6 +942,7 @@ def calculate_strategy_payoff_and_risk(
         "breakeven_points": breakeven_points,
         "net_breakeven_points": net_breakeven_points,
         "confidence_level": float(confidence_level),
+        "z_score": round(z_score, 4),
         "daily_vol": round(eff_daily_vol, 6),
         "expected_shock": round(expected_shock, 2),
         "expected_move_1sigma": round(expected_move_1sigma, 2),
@@ -654,13 +950,19 @@ def calculate_strategy_payoff_and_risk(
         "upper_1sigma": round(spot_val + expected_move_1sigma, 2),
         "delta_normal_var": round(delta_normal_var, 2),
         "delta_gamma_var": round(delta_gamma_var, 2),
+        "full_reval_var": round(full_reval_var, 2),
         "gamma_var_addon": round(gamma_var_addon, 2),
         "upfront_buyer_premium": round(upfront_buyer_premium, 2),
         "short_premium_collected": round(short_premium_collected, 2),
         "short_margin_inr": round(short_margin_inr, 2),
-        "estimated_sebi_margin": round(estimated_sebi_margin, 2),
+        "estimated_nse_margin": round(estimated_nse_margin, 2),
+        "estimated_sebi_margin": round(estimated_nse_margin, 2),
         "sell_stt_inr": round(sell_stt_inr, 2),
+        "nse_txn_charges_inr": round(nse_txn_charges_inr, 2),
+        "sebi_turnover_fee_inr": round(sebi_turnover_fee_inr, 2),
+        "stamp_duty_inr": round(stamp_duty_inr, 2),
         "brokerage_inr": round(brokerage_inr, 2),
+        "gst_inr": round(gst_inr, 2),
         "total_statutory_costs": round(total_statutory_costs, 2),
         "legs": parsed_legs,
         "payoff_curve": payoff_curve,

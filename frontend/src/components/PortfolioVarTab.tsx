@@ -23,7 +23,12 @@ import {
   YAxis,
 } from 'recharts'
 import {
+  buildCleanSpotAxis,
+  computeTightPayoffYDomain,
+  formatAxisINR,
+  formatCompactINR,
   formatINR,
+  formatStrike,
   snapStrikeToStep,
   type IndexMetadata,
   type IndexSymbol,
@@ -33,6 +38,7 @@ import {
   type StrikeOIBreakdown,
   type TradeSide,
 } from '../api/client'
+import { DeltaPsiReferenceMarker } from './DeltaPsiLogo'
 
 export type StrategyPresetId =
   | 'long_call'
@@ -64,6 +70,7 @@ interface PortfolioVarTabProps {
   onLegsChange: (legs: PortfolioPositionLeg[]) => void
   strategyResult: StrategyPayoffResponse | null
   loading: boolean
+  marketStatus?: 'OPEN' | 'CLOSED'
 }
 
 function approxBlack76Price(
@@ -123,6 +130,7 @@ export function PortfolioVarTab({
   onLegsChange,
   strategyResult,
   loading,
+  marketStatus = 'CLOSED',
 }: PortfolioVarTabProps) {
   const lotSize = indexMeta.lot_size
   const strikeStep = indexMeta.strike_step
@@ -254,7 +262,32 @@ export function PortfolioVarTab({
     onLegsChange(legs.filter((l) => l.id !== id))
   }
 
+  const isMarketLive = marketStatus === 'OPEN'
   const payoffCurve = useMemo(() => strategyResult?.payoff_curve ?? [], [strategyResult])
+
+  const spotAxis = useMemo(() => {
+    if (payoffCurve.length >= 2) {
+      const firstS = payoffCurve[0].spot
+      const lastS = payoffCurve[payoffCurve.length - 1].spot
+      const half = Math.max((lastS - firstS) / 2, indexMeta.chart_window)
+      const center = (firstS + lastS) / 2
+      return buildCleanSpotAxis(center, half)
+    }
+    return buildCleanSpotAxis(portfolioSpot, indexMeta.chart_window)
+  }, [payoffCurve, portfolioSpot, indexMeta.chart_window])
+
+  const yDomain = useMemo(() => {
+    const visiblePts = payoffCurve.filter(
+      (p) => p.spot >= spotAxis.minX && p.spot <= spotAxis.maxX,
+    )
+    const vals: number[] = []
+    for (const p of visiblePts.length > 0 ? visiblePts : payoffCurve) {
+      vals.push(p.expiry_net_pnl, p.t0_pnl)
+    }
+    return computeTightPayoffYDomain(vals)
+  }, [payoffCurve, spotAxis])
+
+  const yMaxAbs = Math.max(Math.abs(yDomain[0]), Math.abs(yDomain[1]))
 
   const payoffGradientOffset = useMemo(() => {
     if (payoffCurve.length === 0) return 0.5
@@ -280,6 +313,20 @@ export function PortfolioVarTab({
 
   const liveMtmPnl = strategyResult?.unrealized_mtm_pnl ?? 0
   const netBreakevens = strategyResult?.net_breakeven_points ?? []
+  const approxNseMargin =
+    strategyResult?.estimated_nse_margin ?? strategyResult?.estimated_sebi_margin ?? 0
+  const zApprox =
+    strategyResult?.z_score ?? (confidenceLevel >= 0.99 ? 2.33 : 1.64)
+  const fullRevalLoss =
+    strategyResult?.full_reval_var ?? strategyResult?.delta_gamma_var ?? 0
+  const gammaTailAddon = strategyResult?.gamma_var_addon ?? 0
+  const downsideVarTailSpot =
+    strategyResult && strategyResult.expected_shock > 0
+      ? Number((portfolioSpot - strategyResult.expected_shock).toFixed(2))
+      : null
+  const statutoryTooltip = strategyResult
+    ? `Sell STT (0.15%): ${formatINR(strategyResult.sell_stt_inr)} · NSE Txn (0.03503%): ${formatINR(strategyResult.nse_txn_charges_inr ?? 0)} · SEBI (₹10/Cr): ${formatINR(strategyResult.sebi_turnover_fee_inr ?? 0)} · Buy Stamp (0.003%): ${formatINR(strategyResult.stamp_duty_inr ?? 0)} · Brokerage: ${formatINR(strategyResult.brokerage_inr)} · 18% GST: ${formatINR(strategyResult.gst_inr ?? 0)}`
+    : 'Includes 0.15% sell STT, 0.03503% NSE txn, ₹10/Cr SEBI fee, 0.003% buy stamp duty, ₹20/order brokerage, and 18% GST'
   const spotSliderMin = Math.max(strikeStep, Math.round((portfolioSpot * 0.92) / strikeStep) * strikeStep)
   const spotSliderMax = Math.round((portfolioSpot * 1.08) / strikeStep) * strikeStep
 
@@ -296,10 +343,10 @@ export function PortfolioVarTab({
     <div className="space-y-4 overflow-visible">
       {/* Top 6 Institutional Strategy, Margin, & Tail-Risk KPI Strip */}
       <section className="overflow-visible grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-3.5">
-        {/* Card 1: Live MTM P&L */}
-        <div className="overflow-visible rounded-xl border border-[#1E2538] bg-[#111520] p-4 min-h-[124px] flex flex-col justify-between">
+        {/* Card 1: Market-Status-Aware MTM P&L */}
+        <div className="glass-panel overflow-visible rounded-xl p-4 min-h-[128px] flex flex-col justify-between">
           <div className="text-[11px] font-semibold uppercase tracking-wider text-[#94A3B8]">
-            Live MTM P&amp;L
+            {isMarketLive ? 'LIVE MTM P&L' : 'LAST CLOSE MTM P&L'}
           </div>
           <div
             className={`mt-2 font-mono text-2xl font-bold tabular-nums ${
@@ -311,16 +358,16 @@ export function PortfolioVarTab({
             }`}
           >
             {strategyResult
-              ? `${liveMtmPnl > 0 ? '+' : ''}${formatINR(liveMtmPnl)}`
+              ? formatCompactINR(liveMtmPnl, { decimals: 2, signed: true })
               : '—'}
           </div>
           <div className="mt-1.5 font-mono text-[11px] text-[#94A3B8] tabular-nums">
-            {legs.length} leg{legs.length === 1 ? '' : 's'} · 1 Lot = {lotSize}u
+            {legs.length} leg{legs.length === 1 ? '' : 's'} · 1 Lot = {formatStrike(lotSize, 0)}u
           </div>
         </div>
 
-        {/* Card 2: Max Profit / Max Loss (Net of STT & Brokerage) */}
-        <div className="overflow-visible rounded-xl border border-[#1E2538] bg-[#111520] p-4 min-h-[124px] flex flex-col justify-between">
+        {/* Card 2: Max Profit / Max Loss (Net of Statutory Charges) */}
+        <div className="glass-panel overflow-visible rounded-xl p-4 min-h-[128px] flex flex-col justify-between">
           <div className="text-[11px] font-semibold uppercase tracking-wider text-[#94A3B8]">
             Max Profit / Max Loss
           </div>
@@ -330,7 +377,7 @@ export function PortfolioVarTab({
               {strategyResult
                 ? strategyResult.unlimited_profit
                   ? 'UNLIMITED'
-                  : formatINR(strategyResult.net_max_profit)
+                  : formatCompactINR(strategyResult.net_max_profit, { signed: true })
                 : '—'}
             </div>
             <div className="text-[#FF3B5C]">
@@ -338,55 +385,60 @@ export function PortfolioVarTab({
               {strategyResult
                 ? strategyResult.unlimited_loss
                   ? 'UNLIMITED'
-                  : formatINR(strategyResult.net_max_loss)
+                  : formatCompactINR(strategyResult.net_max_loss)
                 : '—'}
             </div>
           </div>
           <div className="mt-1 font-mono text-[10px] text-[#64748B] tabular-nums">
-            Net of STT (0.15%) &amp; ₹20/order
+            Net of STT, NSE/SEBI, stamp, brok &amp; GST
           </div>
         </div>
 
-        {/* Card 3: Breakeven (Net of Statutory Costs) */}
-        <div className="overflow-visible rounded-xl border border-[#1E2538] bg-[#111520] p-4 min-h-[124px] flex flex-col justify-between">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-[#94A3B8]">
-            Breakeven (Net of STT)
+        {/* Card 3: Approx. Net Breakeven (incl. statutory charges) */}
+        <div
+          className="glass-panel overflow-visible rounded-xl p-4 min-h-[128px] flex flex-col justify-between"
+          title={statutoryTooltip}
+        >
+          <div className="text-[10px] font-semibold uppercase tracking-wider leading-tight text-[#94A3B8]">
+            Approx. Net Breakeven (incl. statutory charges)
           </div>
-          <div className="mt-2 font-mono text-base font-bold text-[#38BDF8] tabular-nums">
+          <div className="mt-1.5 font-mono text-base font-bold text-[#38BDF8] tabular-nums">
             {netBreakevens.length > 0
-              ? netBreakevens.map((b) => b.toLocaleString('en-IN')).join(' · ')
+              ? netBreakevens.map((b) => formatStrike(b, 1)).join(' · ')
               : '—'}
           </div>
-          <div className="mt-1.5 font-mono text-[10px] text-[#94A3B8] tabular-nums">
-            Charges:{' '}
-            {strategyResult ? `₹${strategyResult.total_statutory_costs.toFixed(2)}` : '—'} (STT ₹
-            {strategyResult ? strategyResult.sell_stt_inr.toFixed(1) : '0'})
+          <div className="mt-1 font-mono text-[10px] text-[#94A3B8] tabular-nums">
+            Charges: {strategyResult ? formatINR(strategyResult.total_statutory_costs) : '—'} (STT + GST + Fees)
           </div>
         </div>
 
-        {/* Card 4: Estimated SEBI Margin Blocked */}
-        <div className="overflow-visible rounded-xl border border-[#00B4D8]/35 bg-[#111520] p-4 min-h-[124px] flex flex-col justify-between">
-          <div className="flex items-center justify-between gap-1 text-[11px] font-semibold uppercase tracking-wider text-[#94A3B8]">
-            <span>Est. SEBI Margin</span>
+        {/* Card 4: Est. NSE Clearing Margin (SPAN + Exposure) */}
+        <div
+          className="glass-panel overflow-visible rounded-xl border-[#00B4D8]/35 p-4 min-h-[128px] flex flex-col justify-between"
+          title="Approx. NSE Clearing Margin (SPAN + Exposure) recognizing multi-leg short straddle/strangle hedge offset. Verify exact margin with your broker calculator."
+        >
+          <div className="flex items-start justify-between gap-1 text-[10px] font-semibold uppercase tracking-wider leading-tight text-[#94A3B8]">
+            <span>Est. NSE Clearing Margin (SPAN + Exposure)</span>
             <Wallet className="h-3.5 w-3.5 shrink-0 text-[#38BDF8]" />
           </div>
-          <div className="mt-2 font-mono text-xl font-bold text-[#F1F5F9] tabular-nums">
-            {strategyResult ? formatINR(strategyResult.estimated_sebi_margin) : '—'}
+          <div className="mt-1.5 font-mono text-xl font-bold text-[#F1F5F9] tabular-nums">
+            {strategyResult ? formatCompactINR(approxNseMargin) : '—'}
           </div>
-          <div className="mt-1.5 font-mono text-[10px] text-[#94A3B8] tabular-nums">
-            {strategyResult?.is_expiry_day
-              ? '14% SPAN + 4% Expiry ELM + Buy Prem'
-              : '12% SPAN + 2% ELM + Buy Prem'}
+          <div className="mt-1 font-mono text-[10px] leading-tight text-[#94A3B8]">
+            Approx. NSE Clearing Margin (verify with broker calculator)
           </div>
         </div>
 
-        {/* Card 5: Delta-Normal vs Delta-Gamma VaR (95% / 99% Toggle) */}
-        <div className="overflow-visible rounded-xl border border-[#FF3B5C]/40 bg-[#111520] p-4 min-h-[124px] flex flex-col justify-between">
-          <div className="flex items-center justify-between gap-1">
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-[#94A3B8]">
-              1D VaR (Δ vs Δ-Γ)
+        {/* Card 5: 1-Day 99% VaR + Neon Crimson-Rose (#FF3B5C) Tail Add-on + Full Black-76 Revaluation */}
+        <div
+          className="glass-panel overflow-visible rounded-xl border-[#FF3B5C]/45 p-4 min-h-[128px] flex flex-col justify-between"
+          title={`Delta-Normal vs. Delta-Gamma quadratic approximation at z ≈ ${zApprox.toFixed(2)}, with 99% VaR Convexity Tail Add-on and Full Black-76 Revaluation Loss`}
+        >
+          <div className="flex items-start justify-between gap-1">
+            <span className="text-[10px] font-semibold uppercase tracking-wider leading-tight text-[#94A3B8]">
+              1-Day {Math.round(confidenceLevel * 100)}% VaR &amp; Tail Add-on
             </span>
-            <div className="flex items-center rounded border border-[#1E2538] bg-[#090B10] p-0.5 font-mono text-[10px]">
+            <div className="flex shrink-0 items-center rounded border border-[#1E2538] bg-[#05070c] p-0.5 font-mono text-[10px]">
               {([0.95, 0.99] as const).map((c) => (
                 <button
                   key={c}
@@ -394,7 +446,7 @@ export function PortfolioVarTab({
                   onClick={() => onConfidenceChange(c)}
                   className={`rounded px-1.5 py-0.5 font-semibold cursor-pointer ${
                     confidenceLevel === c
-                      ? 'bg-[#00B4D8] text-[#090B10]'
+                      ? 'bg-[#00B4D8] text-[#05070c]'
                       : 'text-[#94A3B8] hover:text-[#F1F5F9]'
                   }`}
                 >
@@ -403,40 +455,52 @@ export function PortfolioVarTab({
               ))}
             </div>
           </div>
-          <div className="mt-1.5 space-y-0.5 font-mono text-xs tabular-nums">
-            <div className="text-[#94A3B8]">
-              Δ-Normal:{' '}
+          <div className="mt-1 space-y-0.5 font-mono text-[11px] tabular-nums">
+            <div className="flex justify-between text-[#94A3B8]">
+              <span>Δ-Normal:</span>
               <strong className="text-[#F1F5F9]">
-                {strategyResult ? formatINR(strategyResult.delta_normal_var) : '—'}
+                {strategyResult ? formatCompactINR(strategyResult.delta_normal_var) : '—'}
               </strong>
             </div>
-            <div className="text-[#FF3B5C] font-bold text-sm">
-              Δ-Gamma: {strategyResult ? formatINR(strategyResult.delta_gamma_var) : '—'}
+            <div className="flex justify-between text-[#FF3B5C] font-bold">
+              <span>Δ-Gamma ({Math.round(confidenceLevel * 100)}% VaR):</span>
+              <span>{strategyResult ? formatCompactINR(strategyResult.delta_gamma_var) : '—'}</span>
             </div>
-          </div>
-          <div className="mt-1 font-mono text-[10px] text-[#C084FC] tabular-nums">
-            Γ Tail Addon:{' '}
-            {strategyResult
-              ? `${strategyResult.gamma_var_addon >= 0 ? '+' : ''}${formatINR(strategyResult.gamma_var_addon)}`
-              : '—'}
+            <div className="flex justify-between text-[#FF3B5C]/90 text-[10px] font-semibold">
+              <span>{Math.round(confidenceLevel * 100)}% VaR Tail Add-on:</span>
+              <span>
+                {strategyResult
+                  ? formatCompactINR(gammaTailAddon, { signed: true })
+                  : '—'}
+              </span>
+            </div>
+            <div className="flex justify-between text-[#C084FC] text-[10px] font-semibold">
+              <span title="Exact Black-76 portfolio repricing loss at -z·σ and +z·σ">
+                Full Black-76 Reval:
+              </span>
+              <span>{strategyResult ? formatCompactINR(fullRevalLoss) : '—'}</span>
+            </div>
           </div>
         </div>
 
-        {/* Card 6: Net Portfolio Greeks */}
-        <div className="overflow-visible rounded-xl border border-[#1E2538] bg-[#111520] p-4 min-h-[124px] flex flex-col justify-between">
+        {/* Card 6: Net Portfolio Greeks with Explicit Unit Sublabels */}
+        <div
+          className="glass-panel overflow-visible rounded-xl p-4 min-h-[128px] flex flex-col justify-between"
+          title="Δ (index units) · Γ (Δ change per index point) · Θ (₹/day time decay) · ν (₹ per 1% vol point)"
+        >
           <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-[#94A3B8]">
             <span>Net Book Greeks</span>
             <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-[#C084FC]" />
           </div>
-          <div className="mt-1.5 grid grid-cols-2 gap-x-2 gap-y-1 font-mono text-xs tabular-nums">
-            <span>
-              Δ:{' '}
+          <div className="mt-1 grid grid-cols-2 gap-x-2 gap-y-1 font-mono text-[11px] tabular-nums">
+            <span title="Δ (index units): Net equivalent index share exposure">
+              Δ <small className="text-[9px] text-[#64748B]">(idx u)</small>:{' '}
               <strong className="text-[#38BDF8]">
                 {strategyResult ? strategyResult.net_delta.toFixed(2) : '—'}
               </strong>
             </span>
-            <span>
-              Γ:{' '}
+            <span title="Γ (Δ change per index point): Convexity sensitivity per 1-pt spot move">
+              Γ <small className="text-[9px] text-[#64748B]">(Δ/pt)</small>:{' '}
               <strong
                 className={
                   (strategyResult?.net_gamma ?? 0) < 0 ? 'text-[#FF3B5C]' : 'text-[#00E5A0]'
@@ -445,8 +509,8 @@ export function PortfolioVarTab({
                 {strategyResult ? strategyResult.net_gamma.toFixed(4) : '—'}
               </strong>
             </span>
-            <span>
-              Θ:{' '}
+            <span title="Θ (₹/day time decay): Net daily calendar theta in INR">
+              Θ <small className="text-[9px] text-[#64748B]">(₹/day)</small>:{' '}
               <strong
                 className={
                   (strategyResult?.net_theta_daily ?? 0) >= 0
@@ -454,18 +518,22 @@ export function PortfolioVarTab({
                     : 'text-[#FF3B5C]'
                 }
               >
-                {strategyResult ? formatINR(strategyResult.net_theta_daily) : '—'}
+                {strategyResult
+                  ? formatCompactINR(strategyResult.net_theta_daily, { decimals: 0, signed: true })
+                  : '—'}
               </strong>
             </span>
-            <span>
-              ν:{' '}
+            <span title="ν (₹ per 1% vol point): Net P&L sensitivity per +1% IV shift">
+              ν <small className="text-[9px] text-[#64748B]">(₹/1% IV)</small>:{' '}
               <strong className="text-[#C084FC]">
-                {strategyResult ? formatINR(strategyResult.net_vega) : '—'}
+                {strategyResult
+                  ? formatCompactINR(strategyResult.net_vega, { decimals: 0, signed: true })
+                  : '—'}
               </strong>
             </span>
           </div>
           <div className="mt-1 font-mono text-[10px] text-[#64748B] tabular-nums">
-            Syn Fut F: ₹{effectiveForward.toFixed(2)}
+            Syn Fut F: {formatINR(effectiveForward)}
           </div>
         </div>
       </section>
@@ -473,8 +541,8 @@ export function PortfolioVarTab({
       {/* Strategy Builder + Payoff Cone Row */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
         {/* Left 7 Cols: 6 Strategy Presets, What-If Controls, & Multi-Leg Execution Table */}
-        <section className="lg:col-span-7 rounded-xl border border-[#1E2538] bg-[#111520] p-4 space-y-3.5">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E2538] pb-3">
+        <section className="glass-panel lg:col-span-7 rounded-xl p-4 space-y-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E2538]/60 pb-3">
             <div className="flex items-center gap-2">
               <Layers className="h-4 w-4 text-[#38BDF8]" />
               <h2 className="text-xs font-semibold uppercase tracking-wider text-[#F1F5F9]">
@@ -491,7 +559,7 @@ export function PortfolioVarTab({
                   className="inline-flex items-center gap-1 rounded-md border border-[#00B4D8]/60 bg-[#00B4D8]/15 px-2.5 py-1 font-mono text-[10px] font-semibold text-[#38BDF8] hover:bg-[#00B4D8] hover:text-[#090B10] cursor-pointer"
                 >
                   <RotateCcw className="h-3 w-3" />
-                  Reset to Live Market
+                  {isMarketLive ? 'Reset to Live Market' : 'Reset to Last Close'}
                 </button>
               )}
               <button
@@ -523,7 +591,7 @@ export function PortfolioVarTab({
             <div className="space-y-1">
               <div className="flex items-center justify-between">
                 <span className="font-mono text-[10px] uppercase tracking-wider text-[#94A3B8]">
-                  What-If Spot: ₹{portfolioSpot.toFixed(2)}
+                  What-If Spot: {formatINR(portfolioSpot)}
                 </span>
                 <button
                   type="button"
@@ -531,10 +599,16 @@ export function PortfolioVarTab({
                   className={`rounded px-1.5 py-0.5 font-mono text-[9px] font-semibold cursor-pointer ${
                     spotLocked
                       ? 'bg-[#171D2B] text-[#F59E0B] border border-[#F59E0B]/40'
-                      : 'bg-[#00B4D8]/20 text-[#38BDF8] border border-[#00B4D8]/50'
+                      : isMarketLive
+                        ? 'bg-[#00B4D8]/20 text-[#38BDF8] border border-[#00B4D8]/50'
+                        : 'bg-amber-500/10 text-amber-200/85 border border-amber-500/35'
                   }`}
                 >
-                  {spotLocked ? 'LOCKED · UNLOCK' : 'LIVE WS'}
+                  {spotLocked
+                    ? 'LOCKED · UNLOCK'
+                    : isMarketLive
+                      ? 'LIVE WS'
+                      : 'LAST CLOSE (3:30 PM IST)'}
                 </button>
               </div>
               <input
@@ -575,7 +649,9 @@ export function PortfolioVarTab({
                   <th className="px-2.5 py-2.5">Strike</th>
                   <th className="px-2.5 py-2.5">Lots</th>
                   <th className="px-2.5 py-2.5 text-right">Entry ₹</th>
-                  <th className="px-2.5 py-2.5 text-right">Live LTP ₹</th>
+                  <th className="px-2.5 py-2.5 text-right">
+                    {isMarketLive ? 'Live LTP ₹' : 'Last Close ₹'}
+                  </th>
                   <th className="px-2.5 py-2.5 text-right">Leg MTM P&amp;L</th>
                   <th className="px-2.5 py-2.5 text-center">Remove</th>
                 </tr>
@@ -593,7 +669,7 @@ export function PortfolioVarTab({
                         : 'text-[#94A3B8]'
 
                   return (
-                    <tr key={leg.id} className="bg-[#111520] hover:bg-[#171D2B]/65">
+                    <tr key={leg.id} className="hover:bg-[#00B4D8]/5 transition-colors">
                       <td className="px-2.5 py-2">
                         <button
                           type="button"
@@ -672,11 +748,10 @@ export function PortfolioVarTab({
                         />
                       </td>
                       <td className="px-2.5 py-2 text-right font-semibold text-[#38BDF8]">
-                        ₹{leg.live_ltp.toFixed(2)}
+                        {formatINR(leg.live_ltp)}
                       </td>
                       <td className={`px-2.5 py-2 text-right font-semibold ${mtmCls}`}>
-                        {legMtm > 0 ? '+' : ''}
-                        {formatINR(legMtm)}
+                        {formatCompactINR(legMtm, { decimals: 2, signed: true })}
                       </td>
                       <td className="px-2.5 py-2 text-center">
                         <button
@@ -705,60 +780,71 @@ export function PortfolioVarTab({
         </section>
 
         {/* Right 5 Cols: Multi-Leg Strategy Payoff Chart with ±1σ Expected Move Cone */}
-        <section className="lg:col-span-5 rounded-xl border border-[#1E2538] bg-[#111520] p-4 flex flex-col justify-between">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E2538] pb-3">
+        <section className="glass-panel lg:col-span-5 rounded-xl p-4 flex flex-col justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1E2538]/60 pb-3">
             <div className="flex items-center gap-2">
-              <TrendingUp className="h-4 w-4 text-[#00E5A0]" />
+              <TrendingUp className="h-4 w-4 text-[#00B4D8]" />
               <h2 className="text-xs font-semibold uppercase tracking-wider text-[#F1F5F9]">
                 Strategy Payoff &amp; ±1σ Expected Move Cone
               </h2>
             </div>
             {strategyResult && (
               <span className="font-mono text-[10px] text-[#38BDF8] tabular-nums">
-                ±1σ: {strategyResult.lower_1sigma.toFixed(0)} –{' '}
-                {strategyResult.upper_1sigma.toFixed(0)}
+                ±1σ: {formatStrike(Math.round(strategyResult.lower_1sigma), 0)} –{' '}
+                {formatStrike(Math.round(strategyResult.upper_1sigma), 0)}
               </span>
             )}
           </div>
 
-          <div className="my-3 h-[310px] w-full flex-1">
+          <div className="my-3 h-[320px] w-full flex-1">
             <ResponsiveContainer width="100%" height="100%">
               <ComposedChart
                 data={payoffCurve}
-                margin={{ top: 14, right: 16, left: 8, bottom: 8 }}
+                margin={{ top: 28, right: 18, left: 10, bottom: 14 }}
               >
                 <defs>
                   <linearGradient id="strategyPayoffFill" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset={0} stopColor="#00E5A0" stopOpacity={0.35} />
-                    <stop offset={payoffGradientOffset} stopColor="#00E5A0" stopOpacity={0.05} />
-                    <stop offset={payoffGradientOffset} stopColor="#FF3B5C" stopOpacity={0.05} />
-                    <stop offset={1} stopColor="#FF3B5C" stopOpacity={0.35} />
+                    <stop offset={0} stopColor="#00E5A0" stopOpacity={0.3} />
+                    <stop offset={payoffGradientOffset} stopColor="#00E5A0" stopOpacity={0.04} />
+                    <stop offset={payoffGradientOffset} stopColor="#FF3B5C" stopOpacity={0.06} />
+                    <stop offset={1} stopColor="#FF3B5C" stopOpacity={0.34} />
                   </linearGradient>
                 </defs>
-                <CartesianGrid strokeDasharray="3 3" stroke="#1E2538" vertical={false} />
+                <CartesianGrid strokeDasharray="3 3" stroke="#1E2538" strokeOpacity={0.65} vertical={false} />
                 <XAxis
                   dataKey="spot"
                   type="number"
-                  domain={['dataMin', 'dataMax']}
+                  domain={[spotAxis.minX, spotAxis.maxX]}
+                  ticks={spotAxis.ticks}
+                  tickFormatter={(v: number) => formatStrike(v, 0)}
                   stroke="#64748B"
+                  tickMargin={6}
                   tick={{ fill: '#94A3B8', fontSize: 10, fontFamily: 'JetBrains Mono' }}
                 />
                 <YAxis
+                  width={76}
+                  domain={yDomain}
+                  allowDataOverflow
+                  tickCount={6}
                   stroke="#64748B"
-                  tickFormatter={(v: number) => formatINR(v)}
+                  tickFormatter={(v: number) => formatAxisINR(v, yMaxAbs)}
                   tick={{ fill: '#94A3B8', fontSize: 10, fontFamily: 'JetBrains Mono' }}
                 />
                 <Tooltip
                   contentStyle={{
-                    backgroundColor: '#111520',
-                    borderColor: '#1E2538',
-                    borderRadius: '0.5rem',
+                    backgroundColor: 'rgba(11, 15, 25, 0.92)',
+                    borderColor: 'rgba(30, 37, 56, 0.85)',
+                    borderRadius: '0.6rem',
                     fontSize: '12px',
                     fontFamily: 'JetBrains Mono',
                     color: '#F1F5F9',
+                    backdropFilter: 'blur(8px)',
                   }}
-                  formatter={(value, name) => [formatINR(Number(value)), String(name)]}
-                  labelFormatter={(lbl) => `Index Spot: ${lbl}`}
+                  formatter={(value, name) => [
+                    formatINR(Number(value), { signed: true }),
+                    String(name),
+                  ]}
+                  labelFormatter={(lbl) => `Index Spot: ${formatStrike(Number(lbl), 2)}`}
                 />
                 <Legend wrapperStyle={{ fontSize: '11px', fontFamily: 'JetBrains Mono' }} />
 
@@ -767,58 +853,110 @@ export function PortfolioVarTab({
                     x1={strategyResult.lower_1sigma}
                     x2={strategyResult.upper_1sigma}
                     fill="#00B4D8"
-                    fillOpacity={0.08}
+                    fillOpacity={0.07}
                     stroke="#00B4D8"
-                    strokeOpacity={0.25}
+                    strokeOpacity={0.22}
                   />
                 )}
                 <ReferenceLine y={0} stroke="#64748B" strokeWidth={1.25} />
+                {downsideVarTailSpot !== null &&
+                  downsideVarTailSpot >= spotAxis.minX &&
+                  downsideVarTailSpot <= spotAxis.maxX && (
+                    <ReferenceLine
+                      x={downsideVarTailSpot}
+                      stroke="#FF3B5C"
+                      strokeOpacity={0.7}
+                      strokeDasharray="2 3"
+                      label={(props) => (
+                        <DeltaPsiReferenceMarker
+                          viewBox={props.viewBox}
+                          text={`${Math.round(confidenceLevel * 100)}% VaR`}
+                          variant="var_tail"
+                          placement="top"
+                          align="right"
+                        />
+                      )}
+                    />
+                  )}
                 <ReferenceLine
-                  x={portfolioSpot}
-                  stroke="#F1F5F9"
+                  x={effectiveForward}
+                  stroke="#00B4D8"
+                  strokeOpacity={0.85}
                   strokeDasharray="4 4"
-                  label={{ value: 'SPOT', fill: '#F1F5F9', fontSize: 10, position: 'top' }}
+                  label={(props) => (
+                    <DeltaPsiReferenceMarker
+                      viewBox={props.viewBox}
+                      text={`ΔΨ ${spotLocked ? 'SPOT' : 'FWD'} ${formatStrike(effectiveForward, 0)}`}
+                      variant="spot"
+                      placement="top"
+                      align="center"
+                    />
+                  )}
                 />
+                {netBreakevens
+                  .filter((b) => b >= spotAxis.minX && b <= spotAxis.maxX)
+                  .slice(0, 2)
+                  .map((bep, idx) => (
+                    <ReferenceLine
+                      key={`bep-${bep}`}
+                      x={bep}
+                      stroke="#00E5A0"
+                      strokeDasharray="3 3"
+                      label={(props) => (
+                        <DeltaPsiReferenceMarker
+                          viewBox={props.viewBox}
+                          text={`ΔΨ BEP ${formatStrike(bep, 0)}`}
+                          variant="bep"
+                          placement="bottom"
+                          align={idx === 0 ? 'left' : 'right'}
+                        />
+                      )}
+                    />
+                  ))}
                 <Area
                   isAnimationActive={false}
                   type="monotone"
                   dataKey="expiry_net_pnl"
-                  name="Expiry P&L (Net)"
-                  stroke="#00E5A0"
-                  strokeWidth={1.85}
+                  name="Expiry Payoff (Solid)"
+                  stroke="#00B4D8"
+                  strokeWidth={2.75}
                   fill="url(#strategyPayoffFill)"
                 />
                 <Line
                   isAnimationActive={false}
                   type="monotone"
                   dataKey="t0_pnl"
-                  name="Today (T+0) MTM"
-                  stroke="#00B4D8"
-                  strokeWidth={2.3}
+                  name="Today (T+0) MTM (Dashed)"
+                  stroke="#A855F7"
+                  strokeWidth={2.35}
+                  strokeDasharray="5 4"
                   dot={false}
                 />
               </ComposedChart>
             </ResponsiveContainer>
           </div>
 
-          {/* Margin & Statutory Cost Breakdown Footer */}
-          <div className="rounded-lg border border-[#1E2538] bg-[#171D2B] p-3 font-mono text-[11px] grid grid-cols-2 sm:grid-cols-3 gap-2 tabular-nums">
+          {/* Margin & Complete Statutory Cost Breakdown Footer */}
+          <div
+            className="glass-subpanel rounded-lg p-3 font-mono text-[11px] grid grid-cols-2 sm:grid-cols-3 gap-2 tabular-nums"
+            title={statutoryTooltip}
+          >
             <div>
               <div className="text-[#94A3B8]">Upfront Buy Prem</div>
               <div className="font-semibold text-[#F1F5F9]">
-                {strategyResult ? formatINR(strategyResult.upfront_buyer_premium) : '—'}
+                {strategyResult ? formatCompactINR(strategyResult.upfront_buyer_premium) : '—'}
               </div>
             </div>
             <div>
-              <div className="text-[#94A3B8]">Short SPAN + ELM</div>
+              <div className="text-[#94A3B8]">Short SPAN + Exposure</div>
               <div className="font-semibold text-[#38BDF8]">
-                {strategyResult ? formatINR(strategyResult.short_margin_inr) : '—'}
+                {strategyResult ? formatCompactINR(strategyResult.short_margin_inr) : '—'}
               </div>
             </div>
             <div>
-              <div className="text-[#94A3B8]">STT + Brokerage</div>
+              <div className="text-[#94A3B8]">Statutory Charges (All-In)</div>
               <div className="font-semibold text-[#FF3B5C]">
-                {strategyResult ? `₹${strategyResult.total_statutory_costs.toFixed(2)}` : '—'}
+                {strategyResult ? formatINR(strategyResult.total_statutory_costs) : '—'}
               </div>
             </div>
           </div>
@@ -826,13 +964,18 @@ export function PortfolioVarTab({
       </div>
 
       {/* 2D Spot × IV Stress Heatmap (7 Spot Shocks × 3 IV Shocks) */}
-      <section className="rounded-xl border border-[#1E2538] bg-[#111520] p-4 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Grid3X3 className="h-4 w-4 text-[#38BDF8]" />
-            <h2 className="text-xs font-semibold uppercase tracking-wider text-[#F1F5F9]">
-              2D Spot × Implied Volatility Stress Matrix (Simulated Black-76 P&amp;L)
-            </h2>
+      <section className="glass-panel rounded-xl p-4 space-y-3">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div className="space-y-0.5">
+            <div className="flex items-center gap-2">
+              <Grid3X3 className="h-4 w-4 text-[#38BDF8]" />
+              <h2 className="text-xs font-semibold uppercase tracking-wider text-[#F1F5F9]">
+                2D Spot × Implied Volatility Stress Matrix
+              </h2>
+            </div>
+            <p className="font-mono text-[11px] text-[#94A3B8]">
+              Instant Black-76 revaluation across Spot &amp; IV shocks (time to expiry held constant)
+            </p>
           </div>
           <span className="font-mono text-[11px] text-[#94A3B8] tabular-nums">
             Spot Shocks: -3% to +3% · Vol Shocks: -4.0% to +4.0% IV pts
@@ -865,7 +1008,7 @@ export function PortfolioVarTab({
                   >
                     <div>{hdr.spot_label}</div>
                     <div className="text-[9px] font-normal text-[#64748B]">
-                      {hdr.shocked_spot.toFixed(0)}
+                      {formatStrike(Math.round(hdr.shocked_spot), 0)}
                     </div>
                   </th>
                 ))}
@@ -879,20 +1022,24 @@ export function PortfolioVarTab({
                   </td>
                   {row.cells.map((cell) => {
                     const pnl = cell.pnl_inr
-                    const ratio = Math.min(1, Math.abs(pnl) / maxAbsStressPnl)
-                    const bgAlpha = (0.07 + ratio * 0.28).toFixed(3)
+                    const intensity = Math.min(1, Math.abs(pnl) / maxAbsStressPnl)
+                    const bgAlpha = (0.03 + intensity * 0.41).toFixed(3)
                     const bgStyle =
-                      pnl > 0.5
-                        ? { backgroundColor: `rgba(0, 229, 160, ${bgAlpha})` }
-                        : pnl < -0.5
-                          ? { backgroundColor: `rgba(255, 59, 92, ${bgAlpha})` }
-                          : { backgroundColor: '#111520' }
+                      intensity < 0.01 || Math.abs(pnl) < 0.5
+                        ? { backgroundColor: '#111520' }
+                        : pnl > 0
+                          ? { backgroundColor: `rgba(0, 229, 160, ${bgAlpha})` }
+                          : { backgroundColor: `rgba(255, 59, 92, ${bgAlpha})` }
                     const textCls =
-                      pnl > 0.5
-                        ? 'text-[#00E5A0]'
-                        : pnl < -0.5
-                          ? 'text-[#FF3B5C]'
-                          : 'text-[#F1F5F9]'
+                      Math.abs(pnl) < 0.5
+                        ? 'text-[#F1F5F9]'
+                        : pnl > 0
+                          ? intensity > 0.35
+                            ? 'text-[#00E5A0]'
+                            : 'text-[#6EE7B7]'
+                          : intensity > 0.35
+                            ? 'text-[#FF3B5C]'
+                            : 'text-[#FDA4AF]'
                     const isBaseCell = cell.spot_shock_pct === 0 && row.iv_shock_pts === 0
 
                     return (
@@ -903,8 +1050,7 @@ export function PortfolioVarTab({
                           isBaseCell ? 'ring-1 ring-inset ring-[#00B4D8]' : ''
                         }`}
                       >
-                        {pnl > 0 ? '+' : ''}
-                        {formatINR(pnl)}
+                        {formatCompactINR(pnl, { signed: true })}
                       </td>
                     )
                   })}

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Generator
+from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -12,7 +13,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.database import Base, get_db
+from app.database import Base, get_db, get_today_ist
 from app.main import app
 from app.quant_math import (
     DEFAULT_RISK_FREE_RATE,
@@ -202,11 +203,14 @@ def test_short_1lot_atm_nifty_straddle_risk() -> None:
 
 
 def test_health_endpoint() -> None:
-    """Verify FastAPI /health probe returns 200 OK."""
+    """Verify FastAPI /health probe returns 200 OK with market_status and timestamp_ist."""
     client = TestClient(app)
     response = client.get("/health")
     assert response.status_code == 200
-    assert response.json()["status"] == "healthy"
+    body = response.json()
+    assert body["status"] == "ok"
+    assert body["market_status"] in {"OPEN", "CLOSED"}
+    assert "IST" in body["timestamp_ist"]
 
 
 def test_fastapi_full_pipeline_integration(isolated_client: TestClient) -> None:
@@ -214,7 +218,7 @@ def test_fastapi_full_pipeline_integration(isolated_client: TestClient) -> None:
     # 1. GET /health
     health_res = isolated_client.get("/health")
     assert health_res.status_code == 200
-    assert health_res.json()["status"] == "healthy"
+    assert health_res.json()["status"] == "ok"
 
     # 2. POST /pricing/greeks
     greeks_res = isolated_client.post(
@@ -254,11 +258,12 @@ def test_fastapi_full_pipeline_integration(isolated_client: TestClient) -> None:
     assert var_body["delta_gamma_var_inr"] > var_body["delta_normal_var_inr"]
 
     # 4. POST /etl/ingest/NIFTY (mocked curl_cffi live chain so CI is fast & offline-safe)
+    future_exp = (get_today_ist() + timedelta(days=5)).strftime("%d-%b-%Y")
     mock_live = {
         "symbol": "NIFTY",
         "spot_price": 25600.0,
-        "expiry_date": "03-Dec-2026",
-        "days_to_expiry": 4,
+        "expiry_date": future_exp,
+        "days_to_expiry": 5,
         "realized_vol": 0.1420,
         "contracts": [
             {
@@ -288,7 +293,7 @@ def test_fastapi_full_pipeline_integration(isolated_client: TestClient) -> None:
     assert ingest_body["symbol"] == "NIFTY"
     assert ingest_body["rows_inserted"] == 2
     assert ingest_body["spot_price"] == 25600.0
-    assert ingest_body["expiry_date"] == "03-Dec-2026"
+    assert ingest_body["expiry_date"] == future_exp
     assert ingest_body["data_source"] == "NSE OFFICIAL LIVE"
 
     # 5. GET /analytics/NIFTY
@@ -301,3 +306,55 @@ def test_fastapi_full_pipeline_integration(isolated_client: TestClient) -> None:
     assert analytics_body["pcr_oi"] > 0.0
     assert analytics_body["max_call_oi_strike"] is not None
     assert analytics_body["max_put_oi_strike"] is not None
+
+
+def test_bounded_bsm_and_black76_ltp_solver_roundtrip() -> None:
+    """Verify solve_bsm_iv & solve_black76_iv roundtrip exact CE/PE LTPs over [0.01, 5.0] with T = max(DTE/365, 1e-6)."""
+    from app.quant_math import black76_price, solve_black76_iv, solve_bsm_iv
+
+    client = TestClient(app)
+    spot, syn_f, strike, dte = 25698.90, 25753.25, 25900.0, 4.0
+    t_exact = max(dte / 365.0, 1e-6)
+
+    # 1. Black-76 solver & /pricing/greeks roundtrip on 25900 CE (LTP 74.00) and 25900 PE (LTP 221.40)
+    iv_b76_ce = solve_black76_iv(74.0, syn_f, strike, t_exact, "CE", r=0.055)
+    iv_b76_pe = solve_black76_iv(221.4, syn_f, strike, t_exact, "PE", r=0.055)
+    assert iv_b76_ce is not None and 0.01 <= iv_b76_ce <= 5.0
+    assert iv_b76_pe is not None and 0.01 <= iv_b76_pe <= 5.0
+    assert math.isclose(black76_price(syn_f, strike, t_exact, iv_b76_ce, "CE", r=0.055), 74.0, abs_tol=1e-4)
+    assert math.isclose(black76_price(syn_f, strike, t_exact, iv_b76_pe, "PE", r=0.055), 221.4, abs_tol=1e-4)
+
+    # 2. Merton BSM solver & /pricing/greeks roundtrip on 25900 CE (LTP 74.00) and 25900 PE (LTP 221.40)
+    iv_bsm_ce = solve_bsm_iv(74.0, spot, strike, t_exact, r=0.068, option_type="CE", q=0.012)
+    iv_bsm_pe = solve_bsm_iv(221.4, spot, strike, t_exact, r=0.068, option_type="PE", q=0.012)
+    assert iv_bsm_ce is not None and 0.01 <= iv_bsm_ce <= 5.0
+    assert iv_bsm_pe is not None and 0.01 <= iv_bsm_pe <= 5.0
+    assert math.isclose(
+        black_scholes_price(spot, strike, t_exact, r=0.068, sigma=iv_bsm_ce, option_type="CE", q=0.012),
+        74.0,
+        abs_tol=1e-4,
+    )
+    assert math.isclose(
+        black_scholes_price(spot, strike, t_exact, r=0.068, sigma=iv_bsm_pe, option_type="PE", q=0.012),
+        221.4,
+        abs_tol=1e-4,
+    )
+
+    resp_pe = client.post(
+        "/pricing/greeks",
+        json={
+            "spot": spot,
+            "strike": strike,
+            "days_to_expiry": dte,
+            "risk_free_rate": 0.068,
+            "dividend_yield": 0.012,
+            "pricing_model": "bsm",
+            "market_price": 221.4,
+            "option_type": "PE",
+        },
+    )
+    assert resp_pe.status_code == 200
+    body_pe = resp_pe.json()
+    assert round(body_pe["price"], 2) == 221.40
+    assert math.isclose(body_pe["implied_volatility"], iv_bsm_pe, abs_tol=1e-6)
+

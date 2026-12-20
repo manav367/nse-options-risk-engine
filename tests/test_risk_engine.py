@@ -20,6 +20,8 @@ from app.quant_math import (
 from app.risk_engine import (
     NSE_LOT_SIZES,
     RBI_REPO_RATE,
+    calculate_black_scholes,
+    calculate_merton_bsm,
     calculate_strategy_payoff_and_risk,
     evaluate_portfolio_risk,
 )
@@ -193,15 +195,26 @@ def test_black76_atm_symmetry_synthetic_forward_and_iv_solver() -> None:
 
     assert round(ce["delta"], 2) == 0.50
     assert round(pe["delta"], 2) == -0.50
-    assert math.isclose(ce["delta"] - pe["delta"], 1.0, rel_tol=1e-12)
+    expected_disc = math.exp(-0.055 * t_years)
+    assert math.isclose(ce["delta"] - pe["delta"], expected_disc, rel_tol=1e-12)
     assert math.isclose(ce["price"], pe["price"], rel_tol=1e-12)
     assert math.isclose(ce["gamma"], pe["gamma"], rel_tol=1e-12)
     assert math.isclose(ce["vega"], pe["vega"], rel_tol=1e-12)
     assert math.isclose(ce["theta"], pe["theta"], rel_tol=1e-12)
     assert ce["theta"] < 0.0
     assert ce["vega"] > 0.0
+    assert ce["rho"] < 0.0
 
-    # Brent Black-76 IV solver round-trips exact sigma and rejects deep ITM <= intrinsic + 0.05
+    # Exact Merton BSM(S, K, T, r, sigma, q) === Discounted Black-76(F = S*exp((r-q)*T), K, T, sigma, r)
+    from app.quant_math import calculate_greeks
+
+    s_test, k_test, t_test, r_test, q_test, sig_test = 25698.90, 25750.0, 14.0 / 365.0, 0.068, 0.012, 0.145
+    f_merton = s_test * math.exp((r_test - q_test) * t_test)
+    bsm_merton = calculate_greeks(s_test, k_test, t_test, r=r_test, sigma=sig_test, option_type="CE", q=q_test)
+    b76_disc = calculate_black76_greeks(f_merton, k_test, t_test, sigma=sig_test, option_type="CE", r=r_test)
+    assert math.isclose(bsm_merton["price"], b76_disc["price"], rel_tol=1e-12)
+
+    # Brent Black-76 IV solver round-trips exact sigma and rejects deep ITM <= exp(-r*T)*intrinsic + 0.05
     otm_call_px = black76_price(F=25932.20, K=26100.0, T=t_years, sigma=0.1425, option_type="CE")
     solved_ce = solve_black76_iv(otm_call_px, F=25932.20, K=26100.0, T=t_years, option_type="CE")
     assert solved_ce is not None and math.isclose(solved_ce, 0.1425, abs_tol=1e-6)
@@ -210,8 +223,8 @@ def test_black76_atm_symmetry_synthetic_forward_and_iv_solver() -> None:
     solved_pe = solve_black76_iv(otm_put_px, F=25932.20, K=25700.0, T=t_years, option_type="PE")
     assert solved_pe is not None and math.isclose(solved_pe, 0.1560, abs_tol=1e-6)
 
-    # Deep ITM Call priced at or below intrinsic + 0.05 returns None cleanly
-    deep_itm_intrinsic = 25932.20 - 25000.0
+    # Deep ITM Call priced at or below discounted intrinsic + 0.05 returns None cleanly
+    deep_itm_intrinsic = expected_disc * (25932.20 - 25000.0)
     assert solve_black76_iv(deep_itm_intrinsic + 0.02, F=25932.20, K=25000.0, T=t_years, option_type="CE") is None
 
 
@@ -260,12 +273,24 @@ def test_strategy_payoff_breakevens_stt_convexity_addon_sebi_margin_and_stress_m
     assert len(spread_res["breakeven_points"]) == 1
     assert math.isclose(spread_res["breakeven_points"][0], 25900.0, abs_tol=0.05)
 
-    # Sell-side STT = 0.15% * (80 * 65) = ₹7.80; Brokerage = 2 * ₹20 = ₹40.00 -> Total statutory = ₹47.80
-    expected_stt = round(80.0 * 65 * 0.0015, 2)
+    # Complete statutory breakdown: STT (0.15% sell) + NSE (0.03503%) + SEBI (₹10/Cr) + Stamp (0.003% buy) + Brokerage + 18% GST
+    buy_turnover = 180.0 * 65
+    sell_turnover = 80.0 * 65
+    tot_turnover = buy_turnover + sell_turnover
+    expected_stt = round(sell_turnover * 0.0015, 2)
+    expected_nse_txn = round(tot_turnover * 0.0003503, 2)
+    expected_sebi = round(tot_turnover * 0.000001, 2)
+    expected_stamp = round(buy_turnover * 0.00003, 2)
+    expected_brok = 40.0
+    expected_gst = round(0.18 * (40.0 + tot_turnover * 0.0003503 + tot_turnover * 0.000001), 2)
     assert spread_res["sell_stt_inr"] == expected_stt
-    assert spread_res["brokerage_inr"] == 40.0
-    assert spread_res["total_statutory_costs"] == round(expected_stt + 40.0, 2)
-    # Net BEP shifts higher by 47.80 / 65 = 0.74 pts -> 25900.74
+    assert spread_res["nse_txn_charges_inr"] == expected_nse_txn
+    assert spread_res["sebi_turnover_fee_inr"] == expected_sebi
+    assert spread_res["stamp_duty_inr"] == expected_stamp
+    assert spread_res["brokerage_inr"] == expected_brok
+    assert spread_res["gst_inr"] == expected_gst
+    assert spread_res["total_statutory_costs"] > expected_stt + expected_brok
+    # Net BEP shifts higher by total_statutory_costs / 65
     expected_net_bep = 25900.0 + (spread_res["total_statutory_costs"] / 65.0)
     assert math.isclose(spread_res["net_breakeven_points"][0], expected_net_bep, abs_tol=0.05)
     assert spread_res["upfront_buyer_premium"] == 180.0 * 65
@@ -310,8 +335,22 @@ def test_strategy_payoff_breakevens_stt_convexity_addon_sebi_margin_and_stress_m
     assert var_95["net_gamma"] < 0.0
     assert var_95["gamma_var_addon"] > 0.0
     assert var_95["delta_gamma_var"] > var_95["delta_normal_var"]
+    assert var_95["full_reval_var"] > var_95["delta_normal_var"]
     assert var_99_exp["delta_gamma_var"] > var_95["delta_gamma_var"]
-    # Expiry-day SEBI margin (14% SPAN + 4% ELM) strictly exceeds normal-day margin (12% SPAN + 2% ELM)
+    assert var_99_exp["full_reval_var"] > var_95["full_reval_var"]
+    # Short Straddle margin recognizes opposing-leg offset (~1.40x single naked leg, strictly < 2.0x naked leg)
+    single_naked_ce = calculate_strategy_payoff_and_risk(
+        legs=[straddle_legs[0]],
+        spot=spot,
+        forward=25800.0,
+        T=t_years,
+        confidence_level=0.95,
+        annual_vol=0.148,
+        is_expiry_day=False,
+    )
+    assert single_naked_ce["estimated_nse_margin"] < var_95["estimated_nse_margin"] < single_naked_ce["estimated_nse_margin"] * 1.55
+    # Expiry-day NSE margin (14% SPAN + 4% ELM) strictly exceeds normal-day margin (12% SPAN + 2% ELM)
+    assert var_99_exp["estimated_nse_margin"] > var_95["estimated_nse_margin"]
     assert var_99_exp["estimated_sebi_margin"] > var_95["estimated_sebi_margin"]
 
     # Two breakevens on Short Straddle (25800 - 340 = 25460, 25800 + 340 = 26140), tightened by STT + brokerage
@@ -369,5 +408,92 @@ def test_strategy_payoff_breakevens_stt_convexity_addon_sebi_margin_and_stress_m
     )
     assert bsm_resp.status_code == 200
     assert bsm_resp.json()["rho"] > 0.0
+
+
+def test_black_scholes_vs_merton_bsm_and_ce_pe_separation() -> None:
+    """Verify Standard Black-Scholes (q=0) != Merton BSM (q>0) and CE != PE across engine and API."""
+    s = 25698.90
+    k = 25900.0
+    t = 4.0 / 365.0
+    r = 0.068
+    q = 0.012
+    sigma = 0.1292
+
+    bs_ce = calculate_black_scholes(s, k, t, r, sigma, "CE")
+    bs_pe = calculate_black_scholes(s, k, t, r, sigma, "PE")
+    merton_ce = calculate_merton_bsm(s, k, t, r, q, sigma, "CE")
+    merton_pe = calculate_merton_bsm(s, k, t, r, q, sigma, "PE")
+
+    # Standard Black-Scholes (q=0) must differ from Merton BSM (q>0) for both Call and Put
+    assert bs_ce != merton_ce
+    assert bs_pe != merton_pe
+    assert bs_ce["price"] > merton_ce["price"]
+    assert merton_pe["price"] > bs_pe["price"]
+
+    # CE != PE for both Standard Black-Scholes and Merton BSM
+    assert bs_ce != bs_pe
+    assert bs_ce["price"] != bs_pe["price"]
+    assert merton_ce != merton_pe
+    assert merton_ce["price"] != merton_pe["price"]
+
+    # Textbook Put-Call Parity holds exactly for each model
+    assert math.isclose(
+        bs_ce["price"] - bs_pe["price"],
+        s - k * math.exp(-r * t),
+        rel_tol=1e-12,
+    )
+    assert math.isclose(
+        merton_ce["price"] - merton_pe["price"],
+        s * math.exp(-q * t) - k * math.exp(-r * t),
+        rel_tol=1e-12,
+    )
+
+    # FastAPI /pricing/greeks keeps sigma fixed and produces distinct outputs across toggles
+    client = TestClient(app)
+    api_bs_ce = client.post(
+        "/pricing/greeks",
+        json={
+            "spot": s,
+            "strike": k,
+            "days_to_expiry": 4.0,
+            "risk_free_rate": r,
+            "volatility": sigma,
+            "pricing_model": "black_scholes",
+            "option_type": "CE",
+        },
+    ).json()
+    api_merton_ce = client.post(
+        "/pricing/greeks",
+        json={
+            "spot": s,
+            "strike": k,
+            "days_to_expiry": 4.0,
+            "risk_free_rate": r,
+            "dividend_yield": q,
+            "volatility": sigma,
+            "pricing_model": "merton_bsm",
+            "option_type": "CE",
+        },
+    ).json()
+    api_merton_pe = client.post(
+        "/pricing/greeks",
+        json={
+            "spot": s,
+            "strike": k,
+            "days_to_expiry": 4.0,
+            "risk_free_rate": r,
+            "dividend_yield": q,
+            "volatility": sigma,
+            "pricing_model": "merton_bsm",
+            "option_type": "PE",
+        },
+    ).json()
+
+    assert math.isclose(api_bs_ce["price"], bs_ce["price"], rel_tol=1e-12)
+    assert math.isclose(api_merton_ce["price"], merton_ce["price"], rel_tol=1e-12)
+    assert math.isclose(api_merton_pe["price"], merton_pe["price"], rel_tol=1e-12)
+    assert api_bs_ce["price"] != api_merton_ce["price"]
+    assert api_merton_ce["price"] != api_merton_pe["price"]
+
 
 

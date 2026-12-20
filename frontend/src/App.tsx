@@ -1,10 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
-  Activity,
   AlertTriangle,
   BarChart3,
   Calculator,
-  Calendar,
   CheckCircle2,
   ChevronDown,
   ShieldAlert,
@@ -14,7 +12,9 @@ import {
   ORDERED_INDEX_SYMBOLS,
   WS_BASE_URL,
   apiClient,
+  formatINR,
   formatIndexDropdownLabel,
+  formatStrike,
   isMarketOpenIstClient,
   snapStrikeToStep,
   type ChainAnalyticsResponse,
@@ -25,8 +25,12 @@ import {
   type PortfolioPositionLeg,
   type StrategyPayoffResponse,
 } from './api/client'
+import { DeltaPsiLogo } from './components/DeltaPsiLogo'
 import { OptionChainTab, type QuickTradeOrder } from './components/OptionChainTab'
-import { OptionPricerTab, type PricerFormState } from './components/OptionPricerTab'
+import {
+  OptionPricerTab,
+  type PricerFormState,
+} from './components/OptionPricerTab'
 import { PortfolioVarTab } from './components/PortfolioVarTab'
 
 type WorkspaceTab = 'pricer' | 'portfolio' | 'chain'
@@ -57,6 +61,7 @@ export default function App() {
 
   // Real-time Spot, Synthetic Futures (F), Exact T (years), & Previous-Close Benchmark state
   const [liveSpot, setLiveSpot] = useState<number>(DEFAULT_INDEX_CONFIGS.NIFTY.fallback_spot)
+  const [liveTickMs, setLiveTickMs] = useState<number>(() => Date.now())
   const [syntheticFuture, setSyntheticFuture] = useState<number>(
     DEFAULT_INDEX_CONFIGS.NIFTY.fallback_spot,
   )
@@ -74,15 +79,19 @@ export default function App() {
     strike: DEFAULT_INDEX_CONFIGS.NIFTY.fallback_spot,
     days_to_expiry: 7,
     volatility: 0.145,
-    risk_free_rate: 0.055,
-    pricing_model: 'black76',
+    risk_free_rate: 0.068,
+    dividend_yield: 0.012,
+    pricing_model: 'black_scholes',
     option_type: 'CE',
     market_price: '',
   })
   const [pricerSpotLocked, setPricerSpotLocked] = useState<boolean>(false)
   const [pricerDteLocked, setPricerDteLocked] = useState<boolean>(false)
   const [pricerVolLocked, setPricerVolLocked] = useState<boolean>(false)
-  const [greeksResult, setGreeksResult] = useState<GreeksPricingResponse | null>(null)
+  const [greeksState, setGreeksState] = useState<{
+    key: string
+    data: GreeksPricingResponse
+  } | null>(null)
   const [pricerLoading, setPricerLoading] = useState<boolean>(false)
 
   // Tab 2: Portfolio & Delta-Gamma VaR state (Default 1-Lot Short ATM Straddle)
@@ -253,19 +262,12 @@ export default function App() {
 
   const resetPricerToLiveMarket = () => {
     const step = analytics?.strike_step || activeIndexMeta.strike_step
-    const atm = snapStrikeToStep(syntheticFuture || liveSpot, step)
-    const syncedDte = Number((timeToExpiryYears * 365).toFixed(2))
-    const atmRow = analytics?.strikes_oi?.find((r) => r.strike_price === atm)
+    const atm = snapStrikeToStep(liveSpot, step)
+    const syncedDte = Number(Math.max(timeToExpiryYears * 365, 0.01).toFixed(2))
     const baseIv =
       analytics?.atm_iv && analytics.atm_iv > 0
         ? Number((analytics.atm_iv / 100).toFixed(4))
         : analytics?.realized_vol || 0.145
-    const targetIv =
-      atmRow && (pricerForm.option_type === 'CE' ? atmRow.call_iv : atmRow.put_iv) > 0
-        ? Number(
-            (pricerForm.option_type === 'CE' ? atmRow.call_iv : atmRow.put_iv).toFixed(4),
-          )
-        : baseIv
 
     setPricerSpotLocked(false)
     setPricerDteLocked(false)
@@ -275,9 +277,10 @@ export default function App() {
       spot: liveSpot,
       strike: atm,
       days_to_expiry: syncedDte,
-      volatility: targetIv,
-      pricing_model: 'black76',
-      risk_free_rate: 0.055,
+      volatility: baseIv,
+      pricing_model: 'black_scholes',
+      risk_free_rate: 0.068,
+      dividend_yield: 0.012,
       market_price: '',
     }))
   }
@@ -376,9 +379,12 @@ export default function App() {
     let active = true
     const checkHealth = async () => {
       try {
-        await apiClient.getHealth()
+        const health = await apiClient.getHealth()
         if (!active) return
         setHealthStatus('online')
+        if (health.market_status === 'OPEN' || health.market_status === 'CLOSED') {
+          setMarketStatus(health.market_status)
+        }
         setErrorBanner(null)
       } catch {
         if (!active) return
@@ -446,6 +452,11 @@ export default function App() {
               : 7 / 365
 
           setLiveSpot(frame.spot_price)
+          setLiveTickMs(
+            typeof frame.timestamp_ms === 'number' && frame.timestamp_ms > 0
+              ? frame.timestamp_ms
+              : Date.now(),
+          )
           setSyntheticFuture(liveSf)
           setTimeToExpiryYears(liveTte)
           setPreviousClose(prevCloseVal)
@@ -474,8 +485,8 @@ export default function App() {
           const isFirstFrameForChain = calibratedChainKeyRef.current !== chainKey
           if (isFirstFrameForChain) {
             calibratedChainKeyRef.current = chainKey
-            const atm = snapStrikeToStep(liveSf, step)
-            const syncedDte = Number((liveTte * 365).toFixed(2))
+            const atm = snapStrikeToStep(frame.spot_price, step)
+            const syncedDte = Number(Math.max(liveTte * 365, 0.01).toFixed(2))
             const atmRow = frame.strikes_oi?.find((r) => r.strike_price === atm)
             const baseRv =
               frame.atm_iv && frame.atm_iv > 0
@@ -487,15 +498,13 @@ export default function App() {
               atmRow && atmRow.put_iv > 0 ? Number(atmRow.put_iv.toFixed(4)) : baseRv
             const ceAtmLtp = atmRow && atmRow.call_ltp > 0 ? atmRow.call_ltp : 150
             const peAtmLtp = atmRow && atmRow.put_ltp > 0 ? atmRow.put_ltp : 150
-            const pricerSigma =
-              pricerOptionTypeRef.current === 'CE' ? ceAtmIv : peAtmIv
 
             setPricerForm((prevForm) => ({
               ...prevForm,
               spot: frame.spot_price,
               strike: atm,
               days_to_expiry: syncedDte,
-              volatility: pricerSigma,
+              volatility: baseRv,
               market_price: '',
             }))
             setAnnualVol(baseRv)
@@ -598,50 +607,55 @@ export default function App() {
     }
   }, [symbol, selectedExpiry, indexRegistry])
 
-  // Debounced Tab 1 Option Pricer Black-76 / BSM evaluation
+  const pricerExactTte = Math.max(pricerForm.days_to_expiry / 365.0, 1e-6)
+  const pricerEffectiveQ =
+    pricerForm.pricing_model === 'merton_bsm' ? Math.max(pricerForm.dividend_yield, 0) : 0.0
+  const currentPricerKey = `${pricerForm.pricing_model}|${pricerForm.option_type}|${pricerForm.spot.toFixed(2)}|${pricerForm.strike}|${pricerExactTte.toFixed(8)}|${pricerForm.volatility.toFixed(6)}|${pricerForm.risk_free_rate.toFixed(5)}|${pricerEffectiveQ.toFixed(5)}|${pricerForm.market_price.trim()}`
+  const matchedGreeksResult =
+    greeksState && greeksState.key === currentPricerKey ? greeksState.data : null
+
+  // Debounced Tab 1 Option Pricer Standard Black-Scholes (q=0) / Merton BSM (q>0) backend verification
   useEffect(() => {
-    if (healthStatus !== 'online' || activeTab !== 'pricer') return
+    if (activeTab !== 'pricer') return
     let cancelled = false
+    const reqKey = currentPricerKey
     const timer = window.setTimeout(async () => {
       setPricerLoading(true)
       try {
         const parsedMkt =
           pricerForm.market_price.trim() !== '' ? Number(pricerForm.market_price) : undefined
-        const forwardForPricer =
-          pricerSpotLocked || syntheticFuture <= 0 ? pricerForm.spot : syntheticFuture
-        const exactTte =
-          !pricerDteLocked && timeToExpiryYears > 0 ? timeToExpiryYears : undefined
         const res = await apiClient.calculateGreeks({
           spot: pricerForm.spot,
-          synthetic_future: forwardForPricer,
           strike: pricerForm.strike,
           days_to_expiry: pricerForm.days_to_expiry,
-          time_to_expiry: exactTte,
+          time_to_expiry: pricerExactTte,
           risk_free_rate: pricerForm.risk_free_rate,
+          dividend_yield: pricerEffectiveQ,
           pricing_model: pricerForm.pricing_model,
           volatility: parsedMkt !== undefined && parsedMkt > 0 ? undefined : pricerForm.volatility,
           market_price: parsedMkt !== undefined && parsedMkt > 0 ? parsedMkt : undefined,
           option_type: pricerForm.option_type,
         })
-        if (!cancelled) setGreeksResult(res)
+        if (!cancelled) {
+          setGreeksState({ key: reqKey, data: res })
+          setHealthStatus('online')
+        }
       } catch {
-        // Surfaced via status dot
+        // Client-side instantGreeks remains active if backend is unreachable
       } finally {
         if (!cancelled) setPricerLoading(false)
       }
-    }, 200)
+    }, 50)
     return () => {
       cancelled = true
       window.clearTimeout(timer)
     }
   }, [
-    healthStatus,
     activeTab,
+    currentPricerKey,
     pricerForm,
-    pricerSpotLocked,
-    pricerDteLocked,
-    syntheticFuture,
-    timeToExpiryYears,
+    pricerEffectiveQ,
+    pricerExactTte,
   ])
 
   // Debounced Tab 2 Unified Strategy Payoff, SEBI Margin, 95%/99% VaR, & 2D Stress Matrix evaluation
@@ -741,14 +755,68 @@ export default function App() {
       ? analytics.atm_iv / 100
       : analytics?.realized_vol || annualVol
 
+  const defaultPricerAtm = snapStrikeToStep(
+    liveSpot,
+    analytics?.strike_step || activeIndexMeta.strike_step,
+  )
   const pricerHasOverrides =
     pricerSpotLocked ||
     pricerDteLocked ||
     pricerVolLocked ||
-    pricerForm.pricing_model !== 'black76' ||
+    pricerForm.pricing_model !== 'black_scholes' ||
+    pricerForm.strike !== defaultPricerAtm ||
+    Math.abs(pricerForm.risk_free_rate - 0.068) > 1e-5 ||
+    Math.abs(pricerForm.dividend_yield - 0.012) > 1e-5 ||
     pricerForm.market_price.trim() !== ''
 
   const portfolioHasOverrides = portfolioSpotLocked || portfolioVolLocked
+
+  const isPlaybackSnapshot =
+    analytics?.data_source === 'CACHED_CLOSE' || healthStatus === 'offline'
+
+  useEffect(() => {
+    if (!wsConnected || marketStatus !== 'OPEN' || isPlaybackSnapshot) return
+    const id = window.setInterval(() => {
+      setLiveTickMs(Date.now())
+    }, 1000)
+    return () => window.clearInterval(id)
+  }, [wsConnected, marketStatus, isPlaybackSnapshot])
+
+  const liveIstFormatter = useMemo(
+    () =>
+      new Intl.DateTimeFormat('en-GB', {
+        timeZone: 'Asia/Kolkata',
+        day: '2-digit',
+        month: 'short',
+        hour: 'numeric',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: true,
+      }),
+    [],
+  )
+
+  const compactTimestampIst = useMemo(() => {
+    if (wsConnected && marketStatus === 'OPEN' && !isPlaybackSnapshot && liveTickMs > 0) {
+      const formatted = liveIstFormatter
+        .format(new Date(liveTickMs))
+        .replace(/\b(am|pm)\b/i, (m) => m.toUpperCase())
+      return `${formatted} IST`
+    }
+    const raw = analytics?.last_updated_ist?.trim()
+    if (!raw) return '3:30 PM IST'
+    // Compact "07 Dec 2026, 03:30 PM IST" -> "07 Dec, 3:30 PM IST" for crisp single-line pill
+    return raw
+      .replace(/\s+\d{4},/, ',')
+      .replace(/,\s*0(\d:)/, ', $1')
+  }, [
+    wsConnected,
+    marketStatus,
+    isPlaybackSnapshot,
+    liveTickMs,
+    liveIstFormatter,
+    analytics?.last_updated_ist,
+  ])
 
   const navTabs: Array<{ id: WorkspaceTab; label: string; icon: typeof Calculator }> = [
     { id: 'pricer', label: 'Option Pricer & Payoff', icon: Calculator },
@@ -759,143 +827,128 @@ export default function App() {
   const steadyDayColor = isPositive ? 'text-[#00E5A0]' : 'text-[#FF3B5C]'
 
   return (
-    <div className="min-h-screen bg-[#090B10] text-[#F1F5F9] flex flex-col">
-      {/* Top Institutional Navigation Header */}
-      <header className="relative z-20 shrink-0 border-b border-[#1E2538] bg-[#111520]">
-        <div className="mx-auto max-w-[1600px] px-4 pt-3.5 pb-0 space-y-3">
-          <div className="flex flex-wrap lg:flex-nowrap items-center justify-between gap-3">
-            {/* Left: Clean Brand Title & Live Index Ticker */}
-            <div className="flex flex-1 min-w-0 items-center gap-3">
-              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-[#00B4D8]/45 bg-[#00B4D8]/15 text-[#38BDF8] shadow-[0_0_16px_rgba(0,180,216,0.18)]">
-                <Activity className="h-5 w-5" />
-              </div>
-              <div className="min-w-0 flex-1">
+    <div className="relative min-h-screen bg-[#05070c] text-[#F1F5F9] flex flex-col overflow-x-hidden">
+      {/* Top Navigation Header */}
+      <header className="sticky top-0 z-30 shrink-0 border-b border-[#1E2538] bg-[#0B0F19]">
+        <div className="mx-auto max-w-[1600px] px-4 pt-3 pb-0 space-y-2.5">
+          <div className="flex flex-wrap lg:flex-nowrap items-center justify-between gap-4">
+            {/* Left Brand Area: Minimalist 32x32 Monogram + Title + Live Index Ticker */}
+            <div className="flex min-w-0 items-center gap-3">
+              <DeltaPsiLogo size={32} />
+              <div className="min-w-0">
                 <div className="flex items-center gap-2.5 min-w-0">
-                  <h1 className="truncate text-sm sm:text-base font-semibold tracking-wide text-[#F1F5F9]">
-                    Indian F&amp;O Risk Terminal
+                  <h1 className="truncate font-mono text-base sm:text-lg font-bold tracking-tight text-[#F1F5F9]">
+                    nse-options-pricing-engine
                   </h1>
+                  {isPlaybackSnapshot && (
+                    <span
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-amber-400/40 px-2.5 py-0.5 font-mono text-[10px] font-semibold text-amber-200/95 glass-badge"
+                      title="Historical settled playback state active while live exchange feed is offline or rate-limited"
+                    >
+                      <span className="h-1.5 w-1.5 rounded-full bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.8)]" />
+                      Playback Snapshot
+                    </span>
+                  )}
                 </div>
                 <div className="mt-0.5 flex items-center gap-2.5 overflow-hidden whitespace-nowrap font-mono text-[11px] text-[#94A3B8] tabular-nums">
                   <span className="shrink-0 font-medium text-[#F1F5F9]">
                     {activeIndexMeta.display_name}{' '}
                     <span className={`font-bold ${steadyDayColor}`}>
-                      ₹
-                      {liveSpot.toLocaleString('en-IN', {
-                        minimumFractionDigits: 2,
-                        maximumFractionDigits: 2,
-                      })}
+                      {formatINR(liveSpot, 2)}
                     </span>
                   </span>
                   <span className={`shrink-0 font-semibold ${steadyDayColor}`}>
                     {isPositive ? '▲ +' : '▼ '}
-                    {spotChange.toFixed(2)} ({isPositive ? '+' : ''}
+                    {formatStrike(spotChange, 2)} ({isPositive ? '+' : ''}
                     {spotChangePct.toFixed(2)}%)
                   </span>
                   {previousClose > 0 && (
                     <span className="hidden md:inline shrink-0 text-[#94A3B8]">
-                      Prev Close: ₹
-                      {previousClose.toLocaleString('en-IN', {
-                        minimumFractionDigits: 2,
-                        maximumFractionDigits: 2,
-                      })}
+                      Prev Close: {formatINR(previousClose, 2)}
                     </span>
                   )}
                 </div>
               </div>
             </div>
 
-            {/* Right: Locked-Width 6-Index Selector, Expiry Dropdown, & Market Status */}
-            <div className="shrink-0 flex items-center gap-2.5">
-              {/* 6-Index Selector Dropdown */}
-              <div className="relative w-64 shrink-0 flex items-center">
-                <span className="pointer-events-none absolute left-2.5 w-8 text-center rounded bg-[#00B4D8] py-0.5 font-mono text-[10px] font-bold text-[#090B10]">
-                  {activeIndexMeta.exchange}
-                </span>
+            {/* Right Controls Area: Strictly Single-Line Index Selector, Expiry Selector, & Market Status Pill */}
+            <div className="shrink-0 flex items-center gap-3 whitespace-nowrap">
+              {/* Clean Native 6-Index Selector */}
+              <div className="relative shrink-0 flex items-center">
                 <select
                   aria-label="Select Indian F&O Index"
                   value={symbol}
                   onChange={(e) => handleSymbolSwitch(e.target.value as IndexSymbol)}
-                  className="w-64 shrink-0 truncate whitespace-nowrap appearance-none rounded-lg border border-[#1E2538] bg-[#171D2B] pl-12 pr-8 py-1.5 font-mono text-xs font-semibold text-[#F1F5F9] tabular-nums hover:border-[#00B4D8]/70 focus:border-[#00B4D8] focus:ring-2 focus:ring-[#00B4D8]/35 focus:outline-none cursor-pointer"
+                  className="appearance-none bg-[#111520] border border-[#1E2538] hover:border-[#00B4D8]/50 focus:border-[#00B4D8] focus:ring-1 focus:ring-[#00B4D8]/35 focus:outline-none rounded-lg pl-3.5 pr-9 py-2 text-sm font-medium text-slate-100 tabular-nums whitespace-nowrap cursor-pointer"
                 >
-                  <optgroup label="NSE Indices" className="bg-[#111520] text-[#94A3B8]">
+                  <optgroup label="NSE Indices" className="bg-[#0B0F19] text-[#94A3B8]">
                     {nseIndices.map((meta) => (
                       <option
                         key={meta.symbol}
                         value={meta.symbol}
-                        className="bg-[#171D2B] text-[#F1F5F9]"
+                        className="bg-[#111520] text-slate-100"
                       >
                         {formatIndexDropdownLabel(meta)}
                       </option>
                     ))}
                   </optgroup>
-                  <optgroup label="BSE Indices" className="bg-[#111520] text-[#94A3B8]">
+                  <optgroup label="BSE Indices" className="bg-[#0B0F19] text-[#94A3B8]">
                     {bseIndices.map((meta) => (
                       <option
                         key={meta.symbol}
                         value={meta.symbol}
-                        className="bg-[#171D2B] text-[#F1F5F9]"
+                        className="bg-[#111520] text-slate-100"
                       >
                         {formatIndexDropdownLabel(meta)}
                       </option>
                     ))}
                   </optgroup>
                 </select>
-                <ChevronDown className="pointer-events-none absolute right-2.5 h-3.5 w-3.5 text-[#94A3B8]" />
+                <ChevronDown className="pointer-events-none absolute right-3 h-4 w-4 text-[#94A3B8]" />
               </div>
 
-              {/* Interactive Multi-Expiry Selector Dropdown */}
-              <div className="relative w-44 shrink-0 flex items-center">
-                <Calendar className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[#38BDF8]" />
+              {/* Clean Native Multi-Expiry Selector */}
+              <div className="relative shrink-0 flex items-center">
                 <select
                   aria-label="Select Option Expiry Date"
                   value={activeExpiryValue}
                   disabled={expiryOptions.length === 0}
                   onChange={(e) => handleExpirySwitch(e.target.value)}
-                  className="w-44 shrink-0 truncate whitespace-nowrap appearance-none rounded-lg border border-[#1E2538] bg-[#171D2B] pl-8 pr-7 py-1.5 font-mono text-xs font-semibold text-[#F1F5F9] tabular-nums hover:border-[#00B4D8]/70 focus:border-[#00B4D8] focus:ring-2 focus:ring-[#00B4D8]/35 focus:outline-none disabled:opacity-60 cursor-pointer"
+                  className="appearance-none bg-[#111520] border border-[#1E2538] hover:border-[#00B4D8]/50 focus:border-[#00B4D8] focus:ring-1 focus:ring-[#00B4D8]/35 focus:outline-none rounded-lg pl-3.5 pr-9 py-2 text-sm font-medium text-slate-100 tabular-nums whitespace-nowrap disabled:opacity-60 cursor-pointer"
                 >
                   {expiryOptions.length === 0 ? (
-                    <option value="" className="bg-[#171D2B] text-[#94A3B8]">
+                    <option value="" className="bg-[#111520] text-[#94A3B8]">
                       Loading Expiry...
                     </option>
                   ) : (
                     expiryOptions.map((exp) => (
-                      <option key={exp} value={exp} className="bg-[#171D2B] text-[#F1F5F9]">
+                      <option key={exp} value={exp} className="bg-[#111520] text-slate-100">
                         {exp}
                       </option>
                     ))
                   )}
                 </select>
-                <ChevronDown className="pointer-events-none absolute right-2.5 h-3.5 w-3.5 text-[#94A3B8]" />
+                <ChevronDown className="pointer-events-none absolute right-3 h-4 w-4 text-[#94A3B8]" />
               </div>
 
-              {/* Market Open / Settled Status Pill */}
-              <div className="w-[228px] shrink-0 flex flex-col items-center justify-center gap-0.5">
-                {wsConnected && marketStatus === 'OPEN' ? (
-                  <div
-                    className="w-full whitespace-nowrap flex items-center justify-center gap-1.5 rounded-full border border-[#00E5A0]/45 bg-[#00E5A0]/12 px-3 py-1 font-mono text-[11px] font-semibold text-[#00E5A0]"
-                    title="NSE / BSE Market Hours Active (09:15 AM – 03:30 PM IST)"
-                  >
-                    <span className="h-2 w-2 shrink-0 rounded-full bg-[#00E5A0]" />
-                    <span>Market Live</span>
-                  </div>
-                ) : (
-                  <div
-                    className="w-full whitespace-nowrap flex items-center justify-center gap-1.5 rounded-full border border-amber-500/35 bg-[#171D2B] px-3 py-1 font-mono text-[11px] font-medium text-amber-200/90"
-                    title="Official Closing Snapshot (Market Hours: Mon–Fri 09:15 AM – 03:30 PM IST)"
-                  >
-                    <span className="h-2 w-2 shrink-0 rounded-full bg-amber-400/80" />
-                    <span>Market Closed (3:30 PM IST)</span>
-                  </div>
-                )}
-                {analytics?.last_updated_ist && (
-                  <span
-                    className="w-full truncate text-center font-mono text-[10px] text-[#94A3B8] tabular-nums"
-                    title={`Latest exchange snapshot: ${analytics.last_updated_ist}`}
-                  >
-                    {analytics.last_updated_ist}
-                  </span>
-                )}
-              </div>
+              {/* Single-Line Market Live / Last Close Status Pill */}
+              {wsConnected && marketStatus === 'OPEN' ? (
+                <div
+                  className="inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-lg border border-[#00E5A0]/40 bg-[#111520] px-3.5 py-2 font-mono text-xs font-semibold text-[#00E5A0] tabular-nums"
+                  title={`NSE / BSE Market Hours Active (${analytics?.last_updated_ist || '09:15 AM – 03:30 PM IST'})`}
+                >
+                  <span className="h-2 w-2 shrink-0 rounded-full bg-[#00E5A0] animate-pulse shadow-[0_0_8px_rgba(0,229,160,0.8)]" />
+                  <span>Market Live · {compactTimestampIst}</span>
+                </div>
+              ) : (
+                <div
+                  className="inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-lg border border-amber-500/35 bg-[#111520] px-3.5 py-2 font-mono text-xs font-medium text-amber-200/90 tabular-nums"
+                  title={`Official Closing Snapshot (${analytics?.last_updated_ist || 'Mon–Fri 09:15 AM – 03:30 PM IST'})`}
+                >
+                  <span className="h-2 w-2 shrink-0 rounded-full bg-amber-400/85" />
+                  <span>Last Close · {compactTimestampIst}</span>
+                </div>
+              )}
             </div>
           </div>
 
@@ -949,42 +1002,27 @@ export default function App() {
       )}
 
       {/* Active Workspace Tab Content */}
-      <main className="mx-auto max-w-[1600px] w-full flex-1 px-4 pt-5 pb-6 overflow-visible">
+      <main className="relative z-10 mx-auto max-w-[1600px] w-full min-w-0 flex-1 px-4 pt-5 pb-6 overflow-visible">
         {activeTab === 'pricer' && (
           <OptionPricerTab
             symbol={symbol}
             indexMeta={activeIndexMeta}
             form={pricerForm}
-            syntheticFuture={syntheticFuture}
-            timeToExpiryYears={timeToExpiryYears}
             atmIvDecimal={atmIvDecimal}
             strikesOi={analytics?.strikes_oi ?? []}
             hasWhatIfOverrides={pricerHasOverrides}
             onResetToLiveMarket={resetPricerToLiveMarket}
-            dteLocked={pricerDteLocked}
             onChange={(patch, opts) => {
               if (opts?.manualSpotLock) setPricerSpotLocked(true)
               if (opts?.manualDteLock) setPricerDteLocked(true)
               if (opts?.manualVolEdit) setPricerVolLocked(true)
               setPricerForm((prev) => {
                 const next = { ...prev, ...patch }
-                const changedStrikeOrType =
-                  patch.strike !== undefined || patch.option_type !== undefined
                 if (
-                  changedStrikeOrType &&
-                  !opts?.manualVolEdit &&
-                  !pricerVolLocked &&
-                  next.market_price.trim() === ''
+                  (patch.strike !== undefined || patch.option_type !== undefined) &&
+                  patch.market_price === undefined
                 ) {
-                  const row = analytics?.strikes_oi?.find(
-                    (r) => r.strike_price === next.strike,
-                  )
-                  if (row) {
-                    const chainIv = next.option_type === 'CE' ? row.call_iv : row.put_iv
-                    if (chainIv > 0) {
-                      next.volatility = Number(chainIv.toFixed(4))
-                    }
-                  }
+                  next.market_price = ''
                 }
                 return next
               })
@@ -997,8 +1035,9 @@ export default function App() {
                 return next
               })
             }}
-            greeks={greeksResult}
+            greeks={matchedGreeksResult}
             loading={pricerLoading}
+            marketStatus={marketStatus}
           />
         )}
 
@@ -1037,6 +1076,7 @@ export default function App() {
             onLegsChange={setLegs}
             strategyResult={strategyResult}
             loading={varLoading}
+            marketStatus={marketStatus}
           />
         )}
 
@@ -1050,10 +1090,24 @@ export default function App() {
             spotChange={spotChange}
             spotChangePct={spotChangePct}
             isPositive={isPositive}
+            marketStatus={marketStatus}
+            isPlaybackSnapshot={isPlaybackSnapshot}
             onQuickTrade={handleQuickTrade}
           />
         )}
       </main>
+
+      {/* Persistent Global Footer Disclaimer */}
+      <footer className="relative z-10 border-t border-[#1E2538]/60 bg-[#05070c]/90 backdrop-blur-md py-3.5 px-4">
+        <div className="mx-auto max-w-[1600px] flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 font-mono text-[10.5px] leading-relaxed text-[#64748B]">
+          <p>
+            © 2026 nse-options-pricing-engine. Educational &amp; quantitative research terminal. Simulated Black-76 pricing, Delta-Gamma non-linear approximations, and automated invariant validation. Not investment advice.
+          </p>
+          <span className="shrink-0 text-[#94A3B8]/80">
+            Verify live margin &amp; contract obligations with your SEBI-registered broker.
+          </span>
+        </div>
+      </footer>
 
       {/* Quick-Trade Confirmation Toast */}
       {toast && (

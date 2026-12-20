@@ -116,7 +116,9 @@ export function formatIndexDropdownLabel(meta: IndexMetadata): string {
 
 export interface HealthResponse {
   status: string
-  version: string
+  market_status?: 'OPEN' | 'CLOSED' | string
+  timestamp_ist?: string
+  version?: string
 }
 
 export interface MarketSpotResponse {
@@ -149,7 +151,7 @@ export interface LiveTickResponse {
   timestamp: string
 }
 
-export type PricingModelMode = 'black76' | 'bsm'
+export type PricingModelMode = 'black_scholes' | 'merton_bsm'
 export type TradeSide = 'BUY' | 'SELL'
 export type CandleInterval = '1m' | '5m' | '15m' | '1d'
 
@@ -176,6 +178,7 @@ export interface GreeksPricingRequest {
   time_to_expiry?: number
   volatility?: number
   risk_free_rate?: number
+  dividend_yield?: number
   pricing_model?: PricingModelMode
   market_price?: number
   option_type: OptionType
@@ -284,6 +287,7 @@ export interface StrategyPayoffResponse {
   breakeven_points: number[]
   net_breakeven_points: number[]
   confidence_level: number
+  z_score?: number
   daily_vol: number
   expected_shock: number
   expected_move_1sigma: number
@@ -291,13 +295,19 @@ export interface StrategyPayoffResponse {
   upper_1sigma: number
   delta_normal_var: number
   delta_gamma_var: number
+  full_reval_var?: number
   gamma_var_addon: number
   upfront_buyer_premium: number
   short_premium_collected: number
   short_margin_inr: number
+  estimated_nse_margin?: number
   estimated_sebi_margin: number
   sell_stt_inr: number
+  nse_txn_charges_inr?: number
+  sebi_turnover_fee_inr?: number
+  stamp_duty_inr?: number
   brokerage_inr: number
+  gst_inr?: number
   total_statutory_costs: number
   legs: EvaluatedStrategyLeg[]
   payoff_curve: StrategyPayoffCurvePoint[]
@@ -326,6 +336,7 @@ export interface PortfolioVaRResponse {
   confidence_level: number
   delta_normal_var_inr: number
   delta_gamma_var_inr: number
+  full_reval_var_inr?: number
 }
 
 export interface IngestChainResponse {
@@ -429,6 +440,44 @@ export interface ChainAnalyticsResponse {
   strikes_oi: StrikeOIBreakdown[]
 }
 
+export interface OptionChainAuditCheck {
+  id: string
+  label: string
+  formula: string
+  status: 'PASS' | 'WARN'
+  observed: string
+  threshold: string
+}
+
+export interface OptionChainAuditWarning {
+  code: string
+  severity: string
+  message: string
+  annualized_carry_pct?: number
+  basis_pts?: number
+  dte_days?: number
+  divergence_pts?: number
+}
+
+export interface OptionChainAuditResponse {
+  symbol: string
+  status: 'PASS' | 'WARN'
+  is_healthy: boolean
+  spot_price: number
+  synthetic_future: number
+  basis: number
+  dte_days: number
+  annualized_implied_carry: number
+  annualized_implied_carry_pct: number
+  carry_skew_warning: boolean
+  last_candle_close: number | null
+  spot_candle_divergence: number | null
+  atm_parity_residual?: number
+  parity_base_warnings: number
+  checks?: OptionChainAuditCheck[]
+  warnings: OptionChainAuditWarning[]
+}
+
 export interface MarketStreamTickFrame {
   symbol: string
   exchange: ExchangeCode
@@ -470,10 +519,19 @@ export interface MarketStreamTickFrame {
   strikes_oi: StrikeOIBreakdown[]
 }
 
-export const API_BASE_URL: string =
-  (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? 'http://127.0.0.1:8000'
+export const API_BASE_URL: string = (
+  (import.meta.env.VITE_API_URL as string | undefined)?.trim() ||
+  (import.meta.env.VITE_API_BASE_URL as string | undefined)?.trim() ||
+  'http://localhost:8000'
+).replace(/\/+$/, '')
 
-export const WS_BASE_URL: string = API_BASE_URL.replace(/^http/i, 'ws')
+export const WS_BASE_URL: string = (
+  (import.meta.env.VITE_WS_URL as string | undefined)?.trim() ||
+  (import.meta.env.VITE_API_URL
+    ? String(import.meta.env.VITE_API_URL).trim().replace(/^http/i, 'ws')
+    : '') ||
+  'ws://localhost:8000'
+).replace(/\/+$/, '')
 
 export function snapStrikeToStep(spot: number, strikeStep: number): number {
   const step = strikeStep > 0 ? strikeStep : 50
@@ -534,36 +592,26 @@ export function formatIstTimestampWithSeconds(now: Date = new Date()): string {
   }
 }
 
-export function formatINR(value: number): string {
-  const abs = Math.abs(value)
-  const sign = value < 0 ? '-' : ''
-  if (abs >= 1e7) return `${sign}₹${(abs / 1e7).toFixed(2)} Cr`
-  if (abs >= 1e5) return `${sign}₹${(abs / 1e5).toFixed(2)} L`
-  return `${sign}₹${abs.toLocaleString('en-IN', {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  })}`
-}
+import {
+  buildCleanSpotAxis,
+  computeTightPayoffYDomain,
+  formatAxisINR,
+  formatCompactINR,
+  formatCompactNumber,
+  formatINR,
+  formatSignedCompactNumber,
+  formatStrike,
+} from '../utils/formatters'
 
-export function formatCompactNumber(value: number): string {
-  const rounded = Math.round(value)
-  const abs = Math.abs(rounded)
-  const sign = rounded < 0 ? '-' : ''
-  if (abs >= 1e7) return `${sign}${(abs / 1e7).toFixed(2)}Cr`
-  if (abs >= 1e5) return `${sign}${(abs / 1e5).toFixed(2)}L`
-  if (abs >= 1e3) return `${sign}${(abs / 1e3).toFixed(2)}K`
-  return `${sign}${abs}`
-}
-
-export function formatSignedCompactNumber(value: number): string {
-  const rounded = Math.round(value)
-  if (rounded === 0) return '+0'
-  const prefix = rounded > 0 ? '+' : '-'
-  const abs = Math.abs(rounded)
-  if (abs >= 1e7) return `${prefix}${(abs / 1e7).toFixed(2)}Cr`
-  if (abs >= 1e5) return `${prefix}${(abs / 1e5).toFixed(2)}L`
-  if (abs >= 1e3) return `${prefix}${(abs / 1e3).toFixed(2)}K`
-  return `${prefix}${abs}`
+export {
+  buildCleanSpotAxis,
+  computeTightPayoffYDomain,
+  formatAxisINR,
+  formatCompactINR,
+  formatCompactNumber,
+  formatINR,
+  formatSignedCompactNumber,
+  formatStrike,
 }
 
 export function formatSignedOiChangeWithPct(oiChange: number, oiChgPct?: number): string {
@@ -578,12 +626,13 @@ export function formatSignedOiChangeWithPct(oiChange: number, oiChgPct?: number)
 }
 
 async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const hasBody = init?.body !== undefined && init?.body !== null
   const response = await fetch(`${API_BASE_URL}${path}`, {
+    ...init,
     headers: {
-      'Content-Type': 'application/json',
+      ...(hasBody ? { 'Content-Type': 'application/json' } : {}),
       ...(init?.headers ?? {}),
     },
-    ...init,
   })
 
   if (!response.ok) {
@@ -664,5 +713,11 @@ export const apiClient = {
     const qs =
       expiry && expiry.trim() !== '' ? `?expiry=${encodeURIComponent(expiry.trim())}` : ''
     return fetchJson<ChainAnalyticsResponse>(`/analytics/${encodeURIComponent(symbol)}${qs}`)
+  },
+
+  getAudit: (symbol: string, expiry?: string): Promise<OptionChainAuditResponse> => {
+    const qs =
+      expiry && expiry.trim() !== '' ? `?expiry=${encodeURIComponent(expiry.trim())}` : ''
+    return fetchJson<OptionChainAuditResponse>(`/audit/${encodeURIComponent(symbol)}${qs}`)
   },
 }

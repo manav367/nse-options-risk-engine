@@ -6,6 +6,7 @@ import math
 import os
 from collections.abc import Generator, Sequence
 from datetime import date, datetime, time as dt_time, timedelta, timezone
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -35,6 +36,14 @@ from app.quant_math import (
 )
 
 DATABASE_URL: str = os.getenv("DATABASE_URL", "sqlite:///./nse_options.db")
+
+if DATABASE_URL.startswith("sqlite:///") and ":memory:" not in DATABASE_URL:
+    _sqlite_raw_path = DATABASE_URL.replace("sqlite:///", "", 1)
+    if _sqlite_raw_path:
+        try:
+            Path(_sqlite_raw_path).expanduser().resolve().parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
 
 connect_args: dict[str, Any] = (
     {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
@@ -822,9 +831,9 @@ def compute_buyer_theta_and_atm_iv(
     forward_price = (
         float(synthetic_future)
         if synthetic_future is not None and synthetic_future > 0.0
-        else compute_synthetic_future(spot_price, strikes_oi)
+        else compute_synthetic_future(spot_price, strikes_oi, T=t_years)
     )
-    atm_row = min(strikes_oi, key=lambda r: abs(float(r["strike_price"]) - forward_price))
+    atm_row = min(strikes_oi, key=lambda r: abs(float(r["strike_price"]) - spot_price))
     atm_strike = float(atm_row["strike_price"])
 
     call_ltp = float(atm_row.get("call_ltp") or 0.0)
@@ -1023,6 +1032,7 @@ def get_pcr_and_max_oi_analytics(
                 }
                 for sr in strike_rows
             ],
+            T=t_years,
         )
 
         for sr in strike_rows:

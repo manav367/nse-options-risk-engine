@@ -5,8 +5,11 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import datetime
 import logging
+import math
 import os
+import time
 from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Response, WebSocket, WebSocketDisconnect
@@ -17,6 +20,9 @@ from sqlalchemy.orm import Session
 
 from app import __version__
 from app.data_ingestor import (
+    CANDLE_INTERVAL_SECONDS_MAP,
+    _load_bundled_fallback_candles,
+    _synthesize_fallback_candles,
     fetch_fast_spot,
     fetch_intraday_candles,
     fetch_live_spot_tick,
@@ -25,6 +31,7 @@ from app.data_ingestor import (
     market_stream_manager,
 )
 from app.database import (
+    IST_ZONE,
     get_db,
     get_pcr_and_max_oi_analytics,
     init_db,
@@ -36,43 +43,77 @@ from app.index_config import INDEX_CONFIGS, SUPPORTED_INDEX_SYMBOLS, get_index_m
 from app.quant_math import (
     OptionType,
     calculate_black76_greeks,
-    calculate_greeks,
     implied_volatility,
     solve_black76_iv,
+    solve_bsm_iv,
 )
+from app.reconciliation import run_option_chain_audit
 from app.risk_engine import (
     DEFAULT_ANNUAL_VOL,
     DEFAULT_CONFIDENCE_LEVEL,
+    DEFAULT_DIVIDEND_YIELD,
     RBI_REPO_RATE,
     OptionPosition,
     PortfolioRiskSummary,
+    calculate_black_scholes,
+    calculate_merton_bsm,
     calculate_strategy_payoff_and_risk,
     evaluate_portfolio_risk,
 )
 
 logger = logging.getLogger(__name__)
 
-# Single non-blocking 4-second live exchange sync task per active symbol (zero competing loops)
+# Dual real-time NSE/BSE official loops per active symbol:
+# - 1.0s official index spot loop (/api/allIndices / BSE MktCapBoard)
+# - 2.0s official option chain loop (NSE option-chain-v3 / BSE live option chain)
 _active_ws_clients: dict[str, int] = {sym: 0 for sym in SUPPORTED_INDEX_SYMBOLS}
 _active_ws_expiries: dict[str, dict[str, int]] = {sym: {} for sym in SUPPORTED_INDEX_SYMBOLS}
 _chain_loop_tasks: dict[str, asyncio.Task[None]] = {}
+_spot_loop_tasks: dict[str, asyncio.Task[None]] = {}
 _warmup_task: asyncio.Task[None] | None = None
 
 
-async def _option_chain_loop(symbol: str) -> None:
-    """Single 4-second non-blocking exchange sync per active symbol; snaps 250ms micro-ticks to live NSE/BSE prints."""
+async def _fast_spot_loop(symbol: str) -> None:
+    """1.0-second official NSE / BSE live index spot ticker loop preserving authentic option chain LTPs."""
+    target_cadence_sec = 1.0
     try:
         while _active_ws_clients.get(symbol, 0) > 0:
             try:
                 if not is_market_open_ist():
-                    await asyncio.sleep(10.0)
+                    await asyncio.sleep(5.0)
                     continue
-                await asyncio.sleep(4.0)
-                if _active_ws_clients.get(symbol, 0) <= 0 or not is_market_open_ist():
+                t0 = time.monotonic()
+                await asyncio.to_thread(
+                    market_stream_manager.refresh_official_spot_only_sync,
+                    symbol,
+                )
+                elapsed = time.monotonic() - t0
+                await asyncio.sleep(max(0.15, target_cadence_sec - elapsed))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("1s official spot sync note for %s: %s", symbol, exc)
+                await asyncio.sleep(1.5)
+    except asyncio.CancelledError:
+        return
+
+
+async def _option_chain_loop(symbol: str) -> None:
+    """2.0-second official NSE option-chain-v3 / BSE live option chain sync per active symbol."""
+    target_cadence_sec = 2.0
+    try:
+        while _active_ws_clients.get(symbol, 0) > 0:
+            try:
+                if not is_market_open_ist():
+                    await asyncio.sleep(5.0)
                     continue
+                t0 = time.monotonic()
                 exp_map = dict(_active_ws_expiries.get(symbol) or {})
                 target_expiries = [exp_k for exp_k, cnt in exp_map.items() if cnt > 0] or [""]
+                had_error = False
                 for exp_k in target_expiries:
+                    if _active_ws_clients.get(symbol, 0) <= 0:
+                        break
                     try:
                         await asyncio.to_thread(
                             market_stream_manager.refresh_live_chain_state_sync,
@@ -82,37 +123,49 @@ async def _option_chain_loop(symbol: str) -> None:
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
+                        had_error = True
                         logger.warning(
-                            "4.0s option chain sync error for %s (%s) (recovering): %s",
+                            "Official NSE/BSE option chain sync error for %s (%s) (recovering): %s",
                             symbol,
                             exp_k or "nearest",
                             exc,
                         )
+                elapsed = time.monotonic() - t0
+                if had_error:
+                    await asyncio.sleep(3.0)
+                else:
+                    await asyncio.sleep(max(0.25, target_cadence_sec - elapsed))
             except asyncio.CancelledError:
                 raise
             except Exception as outer_exc:
-                logger.warning("4.0s option chain outer loop error for %s: %s", symbol, outer_exc)
-                await asyncio.sleep(4.0)
+                logger.warning("Official option chain outer loop error for %s: %s", symbol, outer_exc)
+                await asyncio.sleep(2.5)
     except asyncio.CancelledError:
         return
 
 
 def _start_symbol_dual_loops(symbol: str) -> None:
-    """Ensure the single 4-second exchange option-chain sync task is running for ``symbol``."""
+    """Ensure the 1.0s official spot loop and 2.0s official option-chain loop are running for ``symbol``."""
     if os.getenv("PYTEST_CURRENT_TEST"):
         return
     chain_task = _chain_loop_tasks.get(symbol)
     if chain_task is None or chain_task.done():
         _chain_loop_tasks[symbol] = asyncio.create_task(_option_chain_loop(symbol))
+    spot_task = _spot_loop_tasks.get(symbol)
+    if spot_task is None or spot_task.done():
+        _spot_loop_tasks[symbol] = asyncio.create_task(_fast_spot_loop(symbol))
 
 
 def _stop_symbol_dual_loops_if_idle(symbol: str) -> None:
-    """Cancel background sync task when the last WebSocket subscriber for ``symbol`` disconnects."""
+    """Cancel background sync tasks when the last WebSocket subscriber for ``symbol`` disconnects."""
     if _active_ws_clients.get(symbol, 0) > 0:
         return
     task = _chain_loop_tasks.pop(symbol, None)
     if task is not None and not task.done():
         task.cancel()
+    s_task = _spot_loop_tasks.pop(symbol, None)
+    if s_task is not None and not s_task.done():
+        s_task.cancel()
 
 
 async def _initial_startup_warmup() -> None:
@@ -153,18 +206,35 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 init_db()
 
 app = FastAPI(
-    title="Indian F&O Options Risk Terminal API",
+    title="nse-options-pricing-engine — Black-76 Options Pricing & Portfolio VaR API",
     description=(
-        "Low-latency Black-Scholes-Merton pricing, Delta-Gamma VaR, "
-        "NSE + BSE + GrowwFeed live option chain ETL, and 250ms WebSocket streaming."
+        "Institutional Black-76 forward pricing, Delta-Gamma VaR, automated market-data "
+        "invariant validation, and 250ms NSE + BSE + GrowwFeed option chain streaming."
     ),
     version=__version__,
     lifespan=lifespan,
 )
 
+def _build_cors_origins() -> list[str]:
+    """Build allowed CORS origins from FRONTEND_URL (Cloud Run / Firebase Hosting) + local dev."""
+    raw_env = os.getenv("FRONTEND_URL", "http://localhost:5173")
+    configured = [u.strip().rstrip("/") for u in raw_env.split(",") if u.strip()]
+    defaults = [
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:8080",
+        "http://127.0.0.1:8080",
+    ]
+    merged: list[str] = []
+    for origin in [*configured, *defaults]:
+        if origin and origin not in merged:
+            merged.append(origin)
+    return merged
+
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origins=_build_cors_origins(),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -184,10 +254,12 @@ def _validate_symbol_or_400(symbol: str) -> str:
 
 
 class HealthResponse(BaseModel):
-    """Service liveness and database readiness status."""
+    """Cloud Run service liveness, market hours status, and IST clock probe."""
 
-    status: str = "healthy"
-    version: str
+    status: str = "ok"
+    market_status: str = "CLOSED"
+    timestamp_ist: str
+    version: str = __version__
 
 
 class IndexMetadataResponse(BaseModel):
@@ -295,9 +367,15 @@ class GreeksPricingRequest(BaseModel):
         validation_alias=AliasChoices("risk_free_rate", "r"),
         description="Annualized risk-free interest rate (RBI repo benchmark = 0.055)",
     )
-    pricing_model: Literal["black76", "bsm"] = Field(
-        default="black76",
-        description="'black76' (Synthetic Forward F) or 'bsm' (Spot S + RBI repo rate r)",
+    dividend_yield: float | None = Field(
+        default=None,
+        ge=0.0,
+        validation_alias=AliasChoices("dividend_yield", "q"),
+        description="Continuous annualized index dividend yield q for Merton BSM (default 0.012)",
+    )
+    pricing_model: Literal["black_scholes", "merton_bsm", "bsm", "black76"] | None = Field(
+        default=None,
+        description="'black_scholes' (Standard q=0), 'merton_bsm'/'bsm' (Merton continuous dividend q), or 'black76'",
     )
     volatility: float | None = Field(
         default=None,
@@ -550,8 +628,15 @@ def favicon() -> Response:
 
 @app.get("/health", response_model=HealthResponse, tags=["System"])
 def health_check() -> HealthResponse:
-    """Liveness and readiness probe."""
-    return HealthResponse(status="healthy", version=__version__)
+    """Cloud Run liveness and readiness probe with IST market status."""
+    market_status = "OPEN" if is_market_open_ist() else "CLOSED"
+    now_ist = datetime.now(IST_ZONE).strftime("%d %b %Y, %I:%M:%S %p IST")
+    return HealthResponse(
+        status="ok",
+        market_status=market_status,
+        timestamp_ist=now_ist,
+        version=__version__,
+    )
 
 
 @app.get("/indices", response_model=list[IndexMetadataResponse], tags=["Market"])
@@ -595,7 +680,29 @@ async def get_symbol_candles(
             status_code=400,
             detail=f"Unsupported interval '{interval}'. Supported intervals: 1m, 5m, 15m, 1d.",
         )
-    candles = await asyncio.to_thread(fetch_intraday_candles, clean_symbol, norm_interval)
+    step_sec = CANDLE_INTERVAL_SECONDS_MAP.get(norm_interval, 300)
+    is_pytest = bool(os.getenv("PYTEST_CURRENT_TEST"))
+    if not is_pytest and market_stream_manager.is_state_stale(
+        clean_symbol,
+        max_age_seconds=8.0 if is_market_open_ist() else 60.0,
+    ):
+        try:
+            await market_stream_manager.ensure_initialized(clean_symbol)
+        except Exception as init_exc:
+            logger.debug("Stream state pre-sync before /candles/%s skipped: %s", clean_symbol, init_exc)
+    try:
+        candles = await asyncio.to_thread(fetch_intraday_candles, clean_symbol, norm_interval)
+    except Exception as exc:
+        logger.warning("Intraday candles fallback to CACHED_CLOSE for %s (%s): %s", clean_symbol, norm_interval, exc)
+        candles = (
+            _load_bundled_fallback_candles(clean_symbol, norm_interval, step_sec)
+            or _synthesize_fallback_candles(clean_symbol, norm_interval, step_sec)
+        )
+    if not candles:
+        candles = (
+            _load_bundled_fallback_candles(clean_symbol, norm_interval, step_sec)
+            or _synthesize_fallback_candles(clean_symbol, norm_interval, step_sec)
+        )
     return IntradayCandlesResponse(
         symbol=clean_symbol,
         interval=norm_interval,
@@ -605,35 +712,51 @@ async def get_symbol_candles(
 
 @app.post("/pricing/greeks", response_model=GreeksPricingResponse, tags=["Pricing"])
 def price_option_greeks(payload: GreeksPricingRequest) -> GreeksPricingResponse:
-    """Compute institutional Black-76 (or BSM reference) theoretical price, Greeks, and implied volatility."""
-    forward_price = (
-        float(payload.synthetic_future)
-        if payload.synthetic_future is not None and payload.synthetic_future > 0.0
-        else float(payload.spot)
-    )
+    """Compute Standard Black-Scholes (q=0) or Merton BSM (q>0) theoretical price, Greeks, and bounded IV."""
     if payload.time_to_expiry is not None and payload.time_to_expiry > 0.0:
-        t_years = float(payload.time_to_expiry)
+        t_years = max(float(payload.time_to_expiry), 1e-6)
     elif payload.days_to_expiry is not None:
         raw_days = float(payload.days_to_expiry)
-        t_years = (max(raw_days * 86400.0, 60.0) / (365.0 * 86400.0)) if raw_days > 0.0 else 0.0
+        t_years = max(raw_days / 365.0, 1e-6) if raw_days > 0.0 else 0.0
     else:
-        t_years = 0.0
+        t_years = 1e-6
 
-    if payload.pricing_model == "bsm":
+    resolved_model = (
+        payload.pricing_model
+        if payload.pricing_model is not None
+        else ("black76" if payload.synthetic_future is not None else "black_scholes")
+    )
+
+    if resolved_model == "black_scholes":
         if payload.market_price is not None:
-            solved_iv = implied_volatility(
+            solved_bs_opt = solve_bsm_iv(
                 market_price=payload.market_price,
                 S=payload.spot,
                 K=payload.strike,
-                T=t_years,
+                T=max(t_years, 1e-6),
                 r=payload.risk_free_rate,
                 option_type=payload.option_type,
+                q=0.0,
+            )
+            solved_iv = (
+                float(solved_bs_opt)
+                if solved_bs_opt is not None
+                else implied_volatility(
+                    market_price=payload.market_price,
+                    S=payload.spot,
+                    K=payload.strike,
+                    T=t_years,
+                    r=payload.risk_free_rate,
+                    option_type=payload.option_type,
+                    q=0.0,
+                )
             )
             sigma = float(payload.volatility) if payload.volatility is not None else solved_iv
         else:
             sigma = float(payload.volatility if payload.volatility is not None else DEFAULT_ANNUAL_VOL)
             solved_iv = sigma
-        greeks = calculate_greeks(
+
+        greeks = calculate_black_scholes(
             S=payload.spot,
             K=payload.strike,
             T=t_years,
@@ -641,7 +764,57 @@ def price_option_greeks(payload: GreeksPricingRequest) -> GreeksPricingResponse:
             sigma=sigma,
             option_type=payload.option_type,
         )
+    elif resolved_model in ("merton_bsm", "bsm"):
+        q_eff = (
+            float(payload.dividend_yield)
+            if payload.dividend_yield is not None
+            else (DEFAULT_DIVIDEND_YIELD if resolved_model == "merton_bsm" else 0.0)
+        )
+        if payload.market_price is not None:
+            solved_bsm_opt = solve_bsm_iv(
+                market_price=payload.market_price,
+                S=payload.spot,
+                K=payload.strike,
+                T=max(t_years, 1e-6),
+                r=payload.risk_free_rate,
+                option_type=payload.option_type,
+                q=q_eff,
+            )
+            solved_iv = (
+                float(solved_bsm_opt)
+                if solved_bsm_opt is not None
+                else implied_volatility(
+                    market_price=payload.market_price,
+                    S=payload.spot,
+                    K=payload.strike,
+                    T=t_years,
+                    r=payload.risk_free_rate,
+                    option_type=payload.option_type,
+                    q=q_eff,
+                )
+            )
+            sigma = float(payload.volatility) if payload.volatility is not None else solved_iv
+        else:
+            sigma = float(payload.volatility if payload.volatility is not None else DEFAULT_ANNUAL_VOL)
+            solved_iv = sigma
+
+        greeks = calculate_merton_bsm(
+            S=payload.spot,
+            K=payload.strike,
+            T=t_years,
+            r=payload.risk_free_rate,
+            q=q_eff,
+            sigma=sigma,
+            option_type=payload.option_type,
+        )
     else:
+        q_fallback = float(payload.dividend_yield or 0.0)
+        forward_price = (
+            float(payload.synthetic_future)
+            if payload.synthetic_future is not None and payload.synthetic_future > 0.0
+            else float(payload.spot)
+            * (math.exp((payload.risk_free_rate - q_fallback) * max(t_years, 0.0)) if t_years > 0.0 else 1.0)
+        )
         if payload.market_price is not None:
             solved_iv_opt = solve_black76_iv(
                 market_price=payload.market_price,
@@ -649,6 +822,7 @@ def price_option_greeks(payload: GreeksPricingRequest) -> GreeksPricingResponse:
                 K=payload.strike,
                 T=t_years,
                 option_type=payload.option_type,
+                r=payload.risk_free_rate,
             )
             solved_iv = float(solved_iv_opt) if solved_iv_opt is not None else 0.0
             sigma = float(payload.volatility) if payload.volatility is not None else solved_iv
@@ -662,6 +836,7 @@ def price_option_greeks(payload: GreeksPricingRequest) -> GreeksPricingResponse:
             T=t_years,
             sigma=sigma,
             option_type=payload.option_type,
+            r=payload.risk_free_rate,
         )
 
     return GreeksPricingResponse(
@@ -850,12 +1025,32 @@ async def get_symbol_analytics(
                 )
         return analytics_res
 
-    analytics = await asyncio.to_thread(_load_analytics)
-    if analytics["captured_at"] is None or analytics["spot_price"] is None:
-        raise HTTPException(
-            status_code=404,
-            detail=f"No option chain snapshots found for '{clean_symbol}'. Run POST /etl/ingest/{clean_symbol} first.",
+    try:
+        analytics = await asyncio.to_thread(_load_analytics)
+    except Exception as exc:
+        logger.warning("Analytics SQLite fallback to bundled CACHED_CLOSE for %s: %s", clean_symbol, exc)
+        analytics = (
+            market_stream_manager.hydrate_from_bundled_fallback(clean_symbol, expiry=req_exp)
+            or {}
         )
+
+    if (
+        not analytics
+        or analytics.get("captured_at") is None
+        or analytics.get("spot_price") is None
+        or not analytics.get("strikes_oi")
+    ):
+        fallback_analytics = market_stream_manager.hydrate_from_bundled_fallback(
+            clean_symbol,
+            expiry=req_exp,
+        )
+        if fallback_analytics is not None:
+            analytics = fallback_analytics
+        else:
+            raise HTTPException(
+                status_code=404,
+                detail=f"No option chain snapshots found for '{clean_symbol}'. Run POST /etl/ingest/{clean_symbol} first.",
+            )
     cached_exps = market_stream_manager.get_available_expiries(clean_symbol)
     if cached_exps:
         merged = list(cached_exps)
@@ -876,6 +1071,25 @@ async def get_symbol_analytics(
     return ChainAnalyticsResponse(**analytics)
 
 
+@app.get("/audit/{symbol}", tags=["Analytics"])
+async def get_symbol_data_audit(
+    symbol: str,
+    expiry: str | None = Query(default=None, description="Optional active expiry date string"),
+) -> dict[str, Any]:
+    """Run put-call parity, implied carry timestamp-skew, and spot-candle reconciliation audit."""
+    analytics_model = await get_symbol_analytics(symbol=symbol, expiry=expiry)
+    candles_model = await get_symbol_candles(symbol=symbol, interval="5m")
+    last_close = (
+        float(candles_model.candles[-1].close)
+        if candles_model.candles
+        else None
+    )
+    return run_option_chain_audit(
+        snapshot=analytics_model.model_dump(),
+        last_candle_close=last_close,
+    )
+
+
 @app.websocket("/ws/market/{symbol}")
 async def websocket_market_stream(
     websocket: WebSocket,
@@ -892,6 +1106,7 @@ async def websocket_market_stream(
     exp_bucket = req_exp or ""
 
     await websocket.accept()
+    market_stream_manager.bind_event_loop(asyncio.get_running_loop())
     _active_ws_clients[clean_symbol] = _active_ws_clients.get(clean_symbol, 0) + 1
     sym_exps = _active_ws_expiries.setdefault(clean_symbol, {})
     sym_exps[exp_bucket] = sym_exps.get(exp_bucket, 0) + 1
@@ -927,10 +1142,20 @@ async def websocket_market_stream(
                 expiry=req_exp,
             )
         )
+        last_seq = market_stream_manager.get_frame_seq(clean_symbol, expiry=req_exp)
         is_pytest = bool(os.getenv("PYTEST_CURRENT_TEST"))
         while True:
-            sleep_sec = 0.25 if (is_market_open_ist() or is_pytest) else 5.0
-            await asyncio.sleep(sleep_sec)
+            if is_pytest:
+                await asyncio.sleep(0.25)
+            elif is_market_open_ist():
+                last_seq = await market_stream_manager.wait_for_next_frame(
+                    clean_symbol,
+                    last_seq=last_seq,
+                    timeout=1.0,
+                    expiry=req_exp,
+                )
+            else:
+                await asyncio.sleep(5.0)
             await websocket.send_json(
                 market_stream_manager.next_tick_frame(
                     clean_symbol,

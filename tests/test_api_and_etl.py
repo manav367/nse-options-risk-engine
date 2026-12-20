@@ -39,11 +39,20 @@ from app.database import (
     format_last_updated_ist,
     get_db,
     get_pcr_and_max_oi_analytics,
+    get_today_ist,
     is_expiry_expired_ist,
     is_market_open_ist,
     select_active_expiry,
 )
 from app.main import app
+
+
+def _future_nse_exp(days: int = 5) -> str:
+    return (get_today_ist() + timedelta(days=days)).strftime("%d-%b-%Y")
+
+
+def _future_bse_exp(days: int = 5) -> str:
+    return (get_today_ist() + timedelta(days=days)).strftime("%d %b %Y")
 
 
 @pytest.fixture()
@@ -79,29 +88,31 @@ def test_default_database_url() -> None:
 
 def test_fetch_live_nse_option_chain_via_curl_cffi() -> None:
     """Verify curl_cffi cookie handshake, nearest_expiry filtering, IV fallback, and Greeks."""
+    near_exp = _future_nse_exp(4)
+    far_exp = _future_nse_exp(11)
     mock_nse_json = {
         "records": {
             "underlyingValue": 25600.0,
             "previousClose": 25450.0,
-            "expiryDates": ["03-Dec-2026", "10-Dec-2026"],
+            "expiryDates": [near_exp, far_exp],
             "data": [
                 {
                     "strikePrice": 25500,
-                    "expiryDate": "03-Dec-2026",
+                    "expiryDate": near_exp,
                     "CE": {"lastPrice": 210.0, "openInterest": 18000, "impliedVolatility": 13.5},
                     "PE": {"lastPrice": 95.0, "openInterest": 42000, "impliedVolatility": 14.8},
                 },
                 {
                     "strikePrice": 25700,
-                    "expiryDate": "03-Dec-2026",
-                    # Zero NSE IV -> must compute via BSM implied_volatility()
+                    "expiryDate": near_exp,
+                    # Zero NSE IV -> must compute via Black-76 solver
                     "CE": {"lastPrice": 98.0, "openInterest": 55000, "impliedVolatility": 0.0},
                     "PE": {"lastPrice": 185.0, "openInterest": 15000, "impliedVolatility": 14.2},
                 },
                 # Farther expiry -> must be excluded strictly
                 {
                     "strikePrice": 25600,
-                    "expiryDate": "10-Dec-2026",
+                    "expiryDate": far_exp,
                     "CE": {"lastPrice": 310.0, "openInterest": 999999, "impliedVolatility": 15.0},
                     "PE": {"lastPrice": 290.0, "openInterest": 999999, "impliedVolatility": 15.0},
                 },
@@ -125,20 +136,20 @@ def test_fetch_live_nse_option_chain_via_curl_cffi() -> None:
     assert result["symbol"] == "NIFTY"
     assert result["spot_price"] == 25600.0
     assert result["previous_close"] == 25450.0
-    assert result["expiry_date"] == "03-Dec-2026"
-    assert len(result["contracts"]) == 4  # Only the 2 strikes from 03-Dec-2026 (CE + PE)
+    assert result["expiry_date"] == near_exp
+    assert len(result["contracts"]) == 4  # Only the 2 strikes from near_exp (CE + PE)
     ce_25700 = next(
         c for c in result["contracts"] if c["strike_price"] == 25700.0 and c["option_type"] == "CE"
     )
     assert ce_25700["open_interest"] == 55000 * 65  # Scaled by NIFTY lot_size=65 to match broker Qty
-    assert ce_25700["implied_volatility"] > 0.0  # Solved via BSM brentq fallback
+    assert ce_25700["implied_volatility"] > 0.0  # Solved via Black-76 brentq fallback
     assert 0.0 < ce_25700["delta"] < 1.0
 
     # Verify yfinance 5d iloc[-2] fallback when NSE payload omits previousClose
     nse_no_prev = {
         "records": {
             "underlyingValue": 25846.80,
-            "expiryDates": ["03-Dec-2026"],
+            "expiryDates": [near_exp],
             "data": mock_nse_json["records"]["data"][:2],
         }
     }
@@ -220,11 +231,12 @@ def test_cte_analytics_full_expiry_pcr_and_windowed_strikes(db_session: Session)
 
     # Latest batch: includes a deep OTM strike (27000, > spot + 1000) that MUST count in PCR
     # but be filtered out of strikes_oi chart array!
+    active_exp = _future_nse_exp(5)
     db_session.add_all(
         [
             OptionChainSnapshot(
                 symbol="NIFTY",
-                expiry_date="03-Dec-2026",
+                expiry_date=active_exp,
                 spot_price=25500.0,
                 strike_price=25600.0,
                 option_type="CE",
@@ -238,7 +250,7 @@ def test_cte_analytics_full_expiry_pcr_and_windowed_strikes(db_session: Session)
             ),
             OptionChainSnapshot(
                 symbol="NIFTY",
-                expiry_date="03-Dec-2026",
+                expiry_date=active_exp,
                 spot_price=25500.0,
                 strike_price=27000.0,  # Outside +/- 1000 chart window, included in total_call_oi
                 option_type="CE",
@@ -252,7 +264,7 @@ def test_cte_analytics_full_expiry_pcr_and_windowed_strikes(db_session: Session)
             ),
             OptionChainSnapshot(
                 symbol="NIFTY",
-                expiry_date="03-Dec-2026",
+                expiry_date=active_exp,
                 spot_price=25500.0,
                 strike_price=25400.0,
                 option_type="PE",
@@ -270,7 +282,7 @@ def test_cte_analytics_full_expiry_pcr_and_windowed_strikes(db_session: Session)
 
     analytics = get_pcr_and_max_oi_analytics("NIFTY", db=db_session)
     assert analytics["symbol"] == "NIFTY"
-    assert analytics["expiry_date"] == "03-Dec-2026"
+    assert analytics["expiry_date"] == active_exp
     assert analytics["data_source"] == "NSE OFFICIAL LIVE"
     assert analytics["total_call_oi"] == 400_000  # 300k + 100k across ALL strikes
     assert analytics["total_put_oi"] == 450_000
@@ -286,11 +298,12 @@ def test_cte_analytics_full_expiry_pcr_and_windowed_strikes(db_session: Session)
 
 def test_ingest_live_nse_and_offline_fallback(db_session: Session) -> None:
     """Verify NSE OFFICIAL LIVE ingestion and OFFLINE SKEW FALLBACK when NSE is unreachable."""
+    live_exp = _future_nse_exp(5)
     mock_live = {
         "symbol": "NIFTY",
         "spot_price": 25610.50,
-        "expiry_date": "03-Dec-2026",
-        "days_to_expiry": 4,
+        "expiry_date": live_exp,
+        "days_to_expiry": 5,
         "realized_vol": 0.1365,
         "contracts": [
             {
@@ -318,11 +331,11 @@ def test_ingest_live_nse_and_offline_fallback(db_session: Session) -> None:
         live_summary = ingest_nse_option_chain("NIFTY", db=db_session)
 
     assert live_summary["data_source"] == "NSE OFFICIAL LIVE"
-    assert live_summary["expiry_date"] == "03-Dec-2026"
+    assert live_summary["expiry_date"] == live_exp
     assert live_summary["spot_price"] == 25610.50
     assert live_summary["rows_inserted"] == 2
 
-    # Fallback check when NSE is unreachable
+    # Fallback check when NSE & Yahoo are unreachable -> falls back to bundled CACHED_CLOSE snapshot
     mock_bnf_yf = {
         "symbol": "BANKNIFTY",
         "ticker": "^NSEBANK",
@@ -336,9 +349,9 @@ def test_ingest_live_nse_and_offline_fallback(db_session: Session) -> None:
     ):
         fb_summary = ingest_nse_option_chain("BANKNIFTY", db=db_session)
 
-    assert fb_summary["data_source"] == "OFFLINE SKEW FALLBACK"
-    assert fb_summary["spot_price"] == 52400.0
-    assert fb_summary["rows_inserted"] > 0
+    assert fb_summary["data_source"] == "CACHED_CLOSE"
+    assert fb_summary["spot_price"] > 50000.0
+    assert fb_summary["rows_inserted"] >= 50
     bnf_rows = list(
         db_session.scalars(select(OptionChainSnapshot).where(OptionChainSnapshot.symbol == "BANKNIFTY")).all()
     )
@@ -347,11 +360,12 @@ def test_ingest_live_nse_and_offline_fallback(db_session: Session) -> None:
 
 def test_fastapi_endpoints_end_to_end(db_session: Session) -> None:
     """Verify FastAPI /etl/ingest/{symbol} and /analytics/{symbol} return expiry_date and data_source."""
+    active_exp = _future_nse_exp(6)
     mock_live = {
         "symbol": "NIFTY",
         "spot_price": 25846.80,
         "previous_close": 25607.20,
-        "expiry_date": "08-Dec-2026",
+        "expiry_date": active_exp,
         "days_to_expiry": 6,
         "realized_vol": 0.1320,
         "contracts": [
@@ -423,7 +437,7 @@ def test_fastapi_endpoints_end_to_end(db_session: Session) -> None:
         assert ingest_resp.status_code == 200
         ing = ingest_resp.json()
         assert ing["data_source"] == "NSE OFFICIAL LIVE"
-        assert ing["expiry_date"] == "08-Dec-2026"
+        assert ing["expiry_date"] == active_exp
         assert ing["spot_price"] == 25846.80
         assert ing["previous_close"] == 25607.20
         assert ing["spot_change"] == 239.60
@@ -441,7 +455,7 @@ def test_fastapi_endpoints_end_to_end(db_session: Session) -> None:
         assert analytics_resp.status_code == 200
         assert analytics_resp.headers.get("access-control-allow-origin") == "http://localhost:5173"
         a_data = analytics_resp.json()
-        assert a_data["expiry_date"] == "08-Dec-2026"
+        assert a_data["expiry_date"] == active_exp
         assert "IST" in a_data["last_updated_ist"]
         assert a_data["data_source"] == "NSE OFFICIAL LIVE"
         assert a_data["spot_price"] == 25846.80
@@ -462,11 +476,12 @@ def test_fastapi_endpoints_end_to_end(db_session: Session) -> None:
 
 def test_websocket_market_stream(db_session: Session) -> None:
     """Verify /ws/market/NIFTY streams valid real-time 250ms tick frames with spot, ATM, and strikes_oi."""
+    ws_exp = _future_nse_exp(6)
     mock_live = {
         "symbol": "NIFTY",
         "spot_price": 25612.40,
         "previous_close": 25657.50,
-        "expiry_date": "08-Dec-2026",
+        "expiry_date": ws_exp,
         "days_to_expiry": 6,
         "realized_vol": 0.145,
         "contracts": [
@@ -527,7 +542,7 @@ def test_websocket_market_stream(db_session: Session) -> None:
         assert frame_1["atm_strike"] == 25600.0
         assert frame_1["lower_strike"] == 25600.0
         assert frame_1["upper_strike"] == 25650.0
-        assert frame_1["expiry_date"] == "08-Dec-2026"
+        assert frame_1["expiry_date"] == ws_exp
         assert "IST" in frame_1["last_updated_ist"]
         assert frame_1["data_source"] == "NSE OFFICIAL LIVE"
         assert isinstance(frame_1["timestamp_ms"], int)
@@ -691,7 +706,7 @@ def test_bse_live_option_chain_and_six_index_websocket_streams(db_session: Sessi
     """Verify BSE live option chain scraping (SENSEX/BANKEX) and /ws/market/{symbol} for all 6 indices."""
     warmup_resp = MagicMock(status_code=200)
     ddl_resp = MagicMock(status_code=200)
-    ddl_resp.json.return_value = {"Table1": [{"ExpiryDate": "04 Dec 2026"}]}
+    ddl_resp.json.return_value = {"Table1": [{"ExpiryDate": _future_bse_exp(5)}]}
 
     bse_sensex_resp = MagicMock(status_code=200)
     bse_sensex_resp.json.return_value = {
@@ -787,7 +802,7 @@ def test_bse_live_option_chain_and_six_index_websocket_streams(db_session: Sessi
     assert bankex_chain["previous_close"] == 60310.00
     assert len(bankex_chain["contracts"]) == 2
 
-    # Verify all 6 indices stream cleanly over /ws/market/{symbol} with Buyer Theta & ATM IV
+    # Verify all 6 indices stream cleanly over /ws/market/{symbol} via bundled CACHED_CLOSE snapshot when offline
     with (
         patch("app.data_ingestor._get_groww_api_token", return_value=None),
         patch("app.data_ingestor.fetch_live_option_chain", side_effect=ConnectionError("Offline")),
@@ -803,9 +818,11 @@ def test_bse_live_option_chain_and_six_index_websocket_streams(db_session: Sessi
                 assert frame["display_name"] == expected_spec["display_name"]
                 assert frame["lot_size"] == expected_spec["lot_size"]
                 assert frame["strike_step"] == expected_spec["strike_step"]
-                assert frame["spot_price"] == expected_spec["fallback_spot"]
-                assert frame["previous_close"] == expected_spec["fallback_spot"]
-                assert frame["is_positive"] is True
+                assert frame["data_source"] == "CACHED_CLOSE"
+                assert frame["spot_price"] > 0.0
+                assert frame["previous_close"] > 0.0
+                assert frame["day_high"] >= frame["spot_price"]
+                assert frame["day_low"] <= frame["spot_price"]
                 assert "total_call_oi_change" in frame
                 assert "total_put_oi_change" in frame
                 assert frame["oi_buildup_signal"] in {
@@ -822,7 +839,7 @@ def test_bse_live_option_chain_and_six_index_websocket_streams(db_session: Sessi
                     "MODERATE IV",
                     "HIGH IV • CRUSH RISK",
                 }
-                assert len(frame["strikes_oi"]) > 0
+                assert len(frame["strikes_oi"]) >= 25
                 assert all(
                     int(row["strike_price"]) % int(expected_spec["strike_step"]) == 0
                     for row in frame["strikes_oi"]
@@ -857,6 +874,7 @@ def test_ist_market_hours_freeze_exact_tte_and_lot_size_scaling(db_session: Sess
     assert math.isclose(tte_post_close, (3.0 * 24.0 * 3600.0) / (365.0 * 24.0 * 3600.0), rel_tol=1e-6)
 
     # Verify NSE lot_size scaling across BANKNIFTY (30), FINNIFTY (60), and MIDCPNIFTY (120)
+    active_nse_exp = _future_nse_exp(5)
     for sym, expected_lot, spot_val, strike_val in (
         ("BANKNIFTY", 30, 53500.0, 53500),
         ("FINNIFTY", 60, 27200.0, 27200),
@@ -866,11 +884,11 @@ def test_ist_market_hours_freeze_exact_tte_and_lot_size_scaling(db_session: Sess
             "records": {
                 "underlyingValue": spot_val,
                 "previousClose": spot_val - 50.0,
-                "expiryDates": ["03-Dec-2026"],
+                "expiryDates": [active_nse_exp],
                 "data": [
                     {
                         "strikePrice": strike_val,
-                        "expiryDate": "03-Dec-2026",
+                        "expiryDate": active_nse_exp,
                         "CE": {
                             "lastPrice": 180.0,
                             "openInterest": 1000,
@@ -947,15 +965,16 @@ def test_nse_and_bse_exact_oi_volume_scaling_and_no_double_multiplication(
     ) == (29_437, 8_400, 710_071)
 
     # 1. End-to-end NSE NIFTY (* 65): 73,506 lots -> 4,777,890 (47.78L) & 151,380 lots -> 9,839,700 (98.40L)
+    nse_exp = _future_nse_exp(5)
     nse_nifty_payload = {
         "records": {
             "underlyingValue": 26150.55,
             "previousClose": 25607.20,
-            "expiryDates": ["08-Dec-2026"],
+            "expiryDates": [nse_exp],
             "data": [
                 {
                     "strikePrice": 26150,
-                    "expiryDates": "08-Dec-2026",
+                    "expiryDates": nse_exp,
                     "CE": {
                         "lastPrice": 64.30,
                         "openInterest": 73_506,
@@ -973,7 +992,7 @@ def test_nse_and_bse_exact_oi_volume_scaling_and_no_double_multiplication(
                 },
                 {
                     "strikePrice": 26200,
-                    "expiryDates": "08-Dec-2026",
+                    "expiryDates": nse_exp,
                     "CE": {
                         "lastPrice": 49.70,
                         "openInterest": 151_380,
@@ -1003,7 +1022,7 @@ def test_nse_and_bse_exact_oi_volume_scaling_and_no_double_multiplication(
     # 2. End-to-end BSE SENSEX (* 1, lot_size=20 NOT multiplied)
     bse_warmup = MagicMock(status_code=200)
     bse_ddl = MagicMock(status_code=200)
-    bse_ddl.json.return_value = {"Table1": [{"ExpiryDate": "03 Dec 2026"}]}
+    bse_ddl.json.return_value = {"Table1": [{"ExpiryDate": _future_bse_exp(5)}]}
     bse_sensex_ok = MagicMock(status_code=200)
     bse_sensex_ok.json.return_value = {
         "UlaValue": "85,021.02",
@@ -1154,12 +1173,14 @@ def test_expired_expiry_rollover_and_post_close_fresh_fetch(
     )
     db_session.commit()
 
-    # Mock NSE payload containing BOTH expired 01-Dec-2026 AND active 08-Dec-2026
+    # Mock NSE payload containing BOTH expired 01-Dec-2026 AND active future expiries
+    roll_near = _future_nse_exp(5)
+    roll_far = _future_nse_exp(12)
     nse_rollover_payload = {
         "records": {
             "underlyingValue": 25893.25,
             "previousClose": 26150.55,
-            "expiryDates": ["01-Dec-2026", "08-Dec-2026", "15-Dec-2026"],
+            "expiryDates": ["01-Dec-2026", roll_near, roll_far],
             "data": [
                 {
                     "strikePrice": 26150,
@@ -1169,7 +1190,7 @@ def test_expired_expiry_rollover_and_post_close_fresh_fetch(
                 },
                 {
                     "strikePrice": 25900,
-                    "expiryDates": "08-Dec-2026",
+                    "expiryDates": roll_near,
                     "CE": {
                         "lastPrice": 184.50,
                         "openInterest": 42_000,
@@ -1210,7 +1231,7 @@ def test_expired_expiry_rollover_and_post_close_fresh_fetch(
         assert fresh_a["market_status"] == "CLOSED"
         assert fresh_a["spot_price"] == 25893.25
         assert fresh_a["previous_close"] == 26150.55
-        assert fresh_a["expiry_date"] == "08-Dec-2026"
+        assert fresh_a["expiry_date"] == roll_near
         assert "IST" in fresh_a["last_updated_ist"]
         assert fresh_a["total_call_oi"] == 42_000 * 65
         assert fresh_a["total_put_oi"] == 38_500 * 65
@@ -1222,12 +1243,12 @@ def test_expired_expiry_rollover_and_post_close_fresh_fetch(
             ).all()
         )
         assert len(remaining) == 2
-        assert all(r.expiry_date == "08-Dec-2026" for r in remaining)
+        assert all(r.expiry_date == roll_near for r in remaining)
 
         with client.websocket_connect("/ws/market/NIFTY") as ws:
             ws_frame = ws.receive_json()
             assert ws_frame["spot_price"] == 25893.25
-            assert ws_frame["expiry_date"] == "08-Dec-2026"
+            assert ws_frame["expiry_date"] == roll_near
             assert "IST" in ws_frame["last_updated_ist"]
 
 
@@ -1236,13 +1257,16 @@ def test_bse_prev_close_multi_expiry_and_option_ltp_chg_pct(
 ) -> None:
     """Verify BSE previous_close (-537.94 / -0.63%), multi-expiry ?expiry=..., and option LTP % gain/loss."""
     # 1a. BSE SENSEX when DerivOptionChain_IV omits PrevClose and 7d daily history ALREADY includes Dec 1
+    bse_e1 = _future_bse_exp(4)
+    bse_e2 = _future_bse_exp(11)
+    bse_e3 = _future_bse_exp(18)
     bse_warmup = MagicMock(status_code=200)
     bse_ddl = MagicMock(status_code=200)
     bse_ddl.json.return_value = {
         "Table1": [
-            {"ExpiryDate": "03 Dec 2026"},
-            {"ExpiryDate": "10 Dec 2026"},
-            {"ExpiryDate": "17 Dec 2026"},
+            {"ExpiryDate": bse_e1},
+            {"ExpiryDate": bse_e2},
+            {"ExpiryDate": bse_e3},
         ]
     }
     bse_sensex_chain = MagicMock(status_code=200)
@@ -1287,7 +1311,7 @@ def test_bse_prev_close_multi_expiry_and_option_ltp_chg_pct(
 
     assert sensex_res_a["spot_price"] == 84483.08
     assert sensex_res_a["previous_close"] == 85021.02
-    assert sensex_res_a["available_expiries"] == ["03 Dec 2026", "10 Dec 2026", "17 Dec 2026"]
+    assert sensex_res_a["available_expiries"] == [bse_e1, bse_e2, bse_e3]
     ce_84500 = next(c for c in sensex_res_a["contracts"] if c["option_type"] == "CE")
     pe_84500 = next(c for c in sensex_res_a["contracts"] if c["option_type"] == "PE")
     # 530.10 - 346.55 = 183.55 -> +346.55 / 183.55 * 100 = +188.80%
@@ -1327,16 +1351,19 @@ def test_bse_prev_close_multi_expiry_and_option_ltp_chg_pct(
         assert s_analytics["strikes_oi"][0]["call_ltp_chg_pct"] == 188.80
         assert s_analytics["strikes_oi"][0]["put_ltp_chg_pct"] == -66.17
 
-    # 2. Multi-Expiry selection (?expiry=08-Dec-2026 vs ?expiry=15-Dec-2026) & NSE LTP pChange
+    # 2. Multi-Expiry selection (?expiry=near vs ?expiry=far) & NSE LTP pChange
+    m_exp1 = _future_nse_exp(4)
+    m_exp2 = _future_nse_exp(11)
+    m_exp3 = _future_nse_exp(18)
     nse_multi_exp_payload = {
         "records": {
             "underlyingValue": 25893.25,
             "previousClose": 26150.55,
-            "expiryDates": ["01-Dec-2026", "08-Dec-2026", "15-Dec-2026", "29-Dec-2026"],
+            "expiryDates": ["01-Dec-2026", m_exp1, m_exp2, m_exp3],
             "data": [
                 {
                     "strikePrice": 25900,
-                    "expiryDates": "08-Dec-2026",
+                    "expiryDates": m_exp1,
                     "CE": {
                         "lastPrice": 130.05,
                         "change": 95.90,
@@ -1358,7 +1385,7 @@ def test_bse_prev_close_multi_expiry_and_option_ltp_chg_pct(
                 },
                 {
                     "strikePrice": 25900,
-                    "expiryDates": "15-Dec-2026",
+                    "expiryDates": m_exp2,
                     "CE": {
                         "lastPrice": 215.40,
                         "change": 48.20,
@@ -1398,27 +1425,27 @@ def test_bse_prev_close_multi_expiry_and_option_ltp_chg_pct(
     ):
         with patch("app.data_ingestor.cffi_requests.Session", side_effect=lambda **_: _make_nse_cm()):
             near_a = client.get("/analytics/NIFTY").json()
-            far_a = client.get("/analytics/NIFTY?expiry=15-Dec-2026").json()
+            far_a = client.get(f"/analytics/NIFTY?expiry={m_exp2}").json()
 
-            assert near_a["expiry_date"] == "08-Dec-2026"
-            assert near_a["available_expiries"] == ["08-Dec-2026", "15-Dec-2026", "29-Dec-2026"]
+            assert near_a["expiry_date"] == m_exp1
+            assert near_a["available_expiries"] == [m_exp1, m_exp2, m_exp3]
             assert near_a["strikes_oi"][0]["call_ltp"] == 130.05
             assert near_a["strikes_oi"][0]["call_ltp_chg_pct"] == 280.82
             assert near_a["strikes_oi"][0]["put_ltp_chg_pct"] == -35.15
 
-            assert far_a["expiry_date"] == "15-Dec-2026"
-            assert far_a["available_expiries"] == ["08-Dec-2026", "15-Dec-2026", "29-Dec-2026"]
+            assert far_a["expiry_date"] == m_exp2
+            assert far_a["available_expiries"] == [m_exp1, m_exp2, m_exp3]
             assert far_a["strikes_oi"][0]["call_ltp"] == 215.40
             assert far_a["strikes_oi"][0]["call_ltp_chg_pct"] == 28.83
             assert far_a["strikes_oi"][0]["put_ltp_chg_pct"] == -7.85
 
-            with client.websocket_connect("/ws/market/NIFTY?expiry=15-Dec-2026") as ws_far:
+            with client.websocket_connect(f"/ws/market/NIFTY?expiry={m_exp2}") as ws_far:
                 ws_far_frame = ws_far.receive_json()
-                assert ws_far_frame["expiry_date"] == "15-Dec-2026"
+                assert ws_far_frame["expiry_date"] == m_exp2
                 assert ws_far_frame["available_expiries"] == [
-                    "08-Dec-2026",
-                    "15-Dec-2026",
-                    "29-Dec-2026",
+                    m_exp1,
+                    m_exp2,
+                    m_exp3,
                 ]
                 assert ws_far_frame["strikes_oi"][0]["call_ltp"] == 215.40
                 assert ws_far_frame["strikes_oi"][0]["call_ltp_chg_pct"] == 28.83
@@ -1483,19 +1510,20 @@ def test_black76_synthetic_forward_otm_parity_iv_and_three_tab_consistency(
     atm_sigma = 0.148
     atm_px = round(black76_price(f_true, 25900.0, t_exact, atm_sigma, "CE"), 2)
 
-    # 25700 strike: OTM Put has clean 15.8% IV, while deep ITM Call trades right at intrinsic (200.00) with 0 NSE IV!
+    # 25700 strike: OTM Put has clean 15.8% IV, while deep ITM Call trades right at discounted intrinsic with 0 NSE IV!
     otm_put_25700 = round(black76_price(f_true, 25700.0, t_exact, 0.158, "PE"), 2)
-    noisy_itm_call_25700 = 200.00  # <= intrinsic (200.00) + 0.05 -> solve_black76_iv returns None -> falls back to Put IV!
+    noisy_itm_call_25700 = round(math.exp(-0.055 * t_exact) * 200.0, 2)  # <= exp(-r*T)*intrinsic + 0.05 -> falls back to Put IV!
 
+    b76_exp = _future_nse_exp(6)
     nse_black76_payload = {
         "records": {
             "underlyingValue": spot,
             "previousClose": 25810.00,
-            "expiryDates": ["08-Dec-2026"],
+            "expiryDates": [b76_exp],
             "data": [
                 {
                     "strikePrice": 25700,
-                    "expiryDates": "08-Dec-2026",
+                    "expiryDates": b76_exp,
                     "CE": {
                         "lastPrice": noisy_itm_call_25700,
                         "openInterest": 12_000,
@@ -1513,7 +1541,7 @@ def test_black76_synthetic_forward_otm_parity_iv_and_three_tab_consistency(
                 },
                 {
                     "strikePrice": 25900,
-                    "expiryDates": "08-Dec-2026",
+                    "expiryDates": b76_exp,
                     "CE": {
                         "lastPrice": atm_px,
                         "openInterest": 48_000,
@@ -1695,6 +1723,294 @@ def test_intraday_candles_endpoint_yfinance_nan_dedup_and_fallback() -> None:
         # Validation errors on bad interval or unknown symbol
         assert client.get("/candles/NIFTY?interval=2h").status_code == 400
         assert client.get("/candles/INVALID_SYM?interval=5m").status_code == 400
+
+
+def test_bundled_fallback_snapshot_cloud_run_resilience(db_session: Session) -> None:
+    """Verify app/data/fallback_snapshot.json covers all 6 indices (25+ strikes & candles) and Audit: PASS (0 warnings)."""
+    from app.data_ingestor import FALLBACK_SNAPSHOT_PATH, get_bundled_index_snapshot
+    from app.main import _build_cors_origins
+    from app.reconciliation import run_option_chain_audit
+
+    assert FALLBACK_SNAPSHOT_PATH.exists()
+    expected_lots = {
+        "NIFTY": 65,
+        "BANKNIFTY": 30,
+        "FINNIFTY": 60,
+        "MIDCPNIFTY": 120,
+        "SENSEX": 20,
+        "BANKEX": 30,
+    }
+    for sym, lot in expected_lots.items():
+        snap = get_bundled_index_snapshot(sym)
+        assert snap is not None
+        assert snap["lot_size"] == lot
+        assert len(snap["strikes"]) >= 25
+        assert len(snap["candles"]["5m"]) >= 30
+        sample_strike = snap["strikes"][15]
+        assert sample_strike["call_ltp"] > 0.0
+        assert sample_strike["put_ltp"] > 0.0
+        assert "call_ltp_chg_pct" in sample_strike
+        assert "put_ltp_chg_pct" in sample_strike
+        assert sample_strike["call_oi"] > 0
+        assert "call_oi_chg_pct" in sample_strike
+        assert sample_strike["call_volume"] > 0
+        assert sample_strike["call_gamma"] > 0.0
+        assert sample_strike["call_theta"] < 0.0
+        assert sample_strike["call_vega"] > 0.0
+
+        # Verify monotonic Call & Put strike ladder + run_option_chain_audit PASS (0 warnings, |eps| <= 0.10)
+        strikes = snap["strikes"]
+        for idx in range(len(strikes) - 1):
+            assert strikes[idx]["call_ltp"] >= strikes[idx + 1]["call_ltp"]
+            assert strikes[idx]["put_ltp"] <= strikes[idx + 1]["put_ltp"]
+
+        raw_audit = run_option_chain_audit(
+            snap,
+            last_candle_close=float(snap["candles"]["5m"][-1]["close"]),
+        )
+        assert raw_audit["status"] == "PASS"
+        assert len(raw_audit["warnings"]) == 0
+        assert abs(float(raw_audit["atm_parity_residual"])) <= 0.10
+
+    with patch.dict("os.environ", {"FRONTEND_URL": "https://nse-fno-terminal.web.app"}):
+        origins = _build_cors_origins()
+        assert "https://nse-fno-terminal.web.app" in origins
+        assert "http://localhost:5173" in origins
+
+    with (
+        patch("app.data_ingestor._get_groww_api_token", return_value=None),
+        patch("app.data_ingestor.fetch_live_option_chain", side_effect=ConnectionError("Cloud IP 403")),
+        patch("app.data_ingestor.yf.Ticker", side_effect=ConnectionError("Yahoo 429")),
+        TestClient(app) as client,
+    ):
+        health = client.get("/health").json()
+        assert health["status"] == "ok"
+        assert health["market_status"] in {"OPEN", "CLOSED"}
+        assert "IST" in health["timestamp_ist"]
+
+        for sym in SUPPORTED_INDEX_SYMBOLS:
+            a_resp = client.get(f"/analytics/{sym}")
+            assert a_resp.status_code == 200
+            a_body = a_resp.json()
+            assert a_body["data_source"] == "CACHED_CLOSE"
+            assert len(a_body["strikes_oi"]) >= 25
+
+            c_resp = client.get(f"/candles/{sym}?interval=5m")
+            assert c_resp.status_code == 200
+            c_body = c_resp.json()
+            assert len(c_body["candles"]) >= 30
+
+            aud_resp = client.get(f"/audit/{sym}")
+            assert aud_resp.status_code == 200
+            aud_body = aud_resp.json()
+            assert aud_body["status"] == "PASS"
+            assert len(aud_body["warnings"]) == 0
+            assert abs(float(aud_body["atm_parity_residual"])) <= 0.10
+
+
+def test_audit_implied_carry_candle_sync_and_prev_close_pct_base(db_session: Session) -> None:
+    """Verify run_option_chain_audit carry skew warning, flat candle stub merge/sync, and pChange base parity."""
+    from app.data_ingestor import _compute_ltp_change_and_pct, get_bundled_index_snapshot
+    from app.reconciliation import run_option_chain_audit
+
+    # 1. Healthy forward carry (~6.1% annualized) passes cleanly with zero carry skew warning
+    healthy_audit = run_option_chain_audit(
+        {
+            "symbol": "NIFTY",
+            "spot_price": 25846.80,
+            "synthetic_future": 25868.50,
+            "days_to_expiry": 5.0,
+        },
+        last_candle_close=25846.80,
+    )
+    assert healthy_audit["is_healthy"] is True
+    assert healthy_audit["carry_skew_warning"] is False
+    assert healthy_audit["spot_candle_divergence"] == 0.0
+
+    # 2. Unrealistic > +10% annualized carry (timestamp skew between spot and option LTPs) flags warning
+    high_carry_audit = run_option_chain_audit(
+        {
+            "symbol": "NIFTY",
+            "spot_price": 25648.50,
+            "synthetic_future": 25790.00,  # +141.5 pts over 4d -> ~+50.3% annualized carry!
+            "days_to_expiry": 4.0,
+        },
+        last_candle_close=25683.00,  # 34.5 pt Yahoo vs NSE divergence
+    )
+    assert high_carry_audit["carry_skew_warning"] is True
+    assert high_carry_audit["status"] == "WARN"
+    codes = {w["code"] for w in high_carry_audit["warnings"]}
+    assert "SYNTHETIC_FORWARD_CARRY_SKEW" in codes
+    assert "SPOT_CANDLE_TIMESTAMP_DIVERGENCE" in codes
+
+    # 3. Unrealistic < -2% negative annualized carry also flags warning
+    neg_carry_audit = run_option_chain_audit(
+        {
+            "symbol": "NIFTY",
+            "spot_price": 25648.50,
+            "synthetic_future": 25590.00,
+            "days_to_expiry": 4.0,
+        }
+    )
+    assert neg_carry_audit["carry_skew_warning"] is True
+
+    # 4. _compute_ltp_change_and_pct prioritizes authoritative prev_close over stale exchange pChange
+    chg_val, pct_val = _compute_ltp_change_and_pct(
+        ltp=120.0,
+        raw_change=20.0,
+        raw_pct=-9.99,  # Contradictory stale exchange pChange
+        raw_prev_ltp=100.0,
+    )
+    assert chg_val == 20.0
+    assert pct_val == 20.0  # Computed strictly from (120 - 100) / 100 * 100
+
+    # 5. Bundled snapshot ATM Call & Put % changes obey put-call parity on previous_close bases
+    nifty_snap = get_bundled_index_snapshot("NIFTY")
+    assert nifty_snap is not None
+    atm_row = nifty_snap["strikes"][15]
+    assert atm_row["call_iv"] == atm_row["put_iv"]
+    prev_c = atm_row["call_ltp"] - atm_row["call_ltp_change"]
+    prev_p = atm_row["put_ltp"] - atm_row["put_ltp_change"]
+    prev_f = nifty_snap["synthetic_future"] - (nifty_snap["spot_price"] - nifty_snap["previous_close"])
+    disc_prev = math.exp(-0.055 * (float(nifty_snap["time_to_expiry_years"]) + 1.0 / 365.0))
+    assert abs((prev_c - prev_p) - disc_prev * (prev_f - atm_row["strike_price"])) < 0.35
+
+    # 6. Flat O=H=L=C trailing Yahoo stub bar is merged and anchored 1:1 to initialized authoritative spot
+    t1 = pd.Timestamp("2026-12-03 09:55:00+00:00")
+    t2 = pd.Timestamp("2026-12-03 10:00:00+00:00")  # Flat post-close stub 25683.50
+    stub_df = pd.DataFrame(
+        {
+            "Open": [25660.0, 25683.5],
+            "High": [25675.0, 25683.5],
+            "Low": [25642.0, 25683.5],
+            "Close": [25655.0, 25683.5],
+            "Volume": [120000.0, 5000.0],
+        },
+        index=[t1, t2],
+    )
+    mock_yf = MagicMock()
+    mock_yf.history.return_value = stub_df
+    market_stream_manager.reset_for_testing()
+    market_stream_manager._states["NIFTY"].initialized = True
+    market_stream_manager._states["NIFTY"].current_spot = 25648.50
+
+    with (
+        patch("app.data_ingestor._get_groww_api_token", return_value=None),
+        patch("app.data_ingestor.fetch_live_option_chain", side_effect=ConnectionError("Offline")),
+        patch("app.data_ingestor.yf.Ticker", return_value=mock_yf),
+        TestClient(app) as client,
+    ):
+        c_res = client.get("/candles/NIFTY?interval=5m").json()
+        assert len(c_res["candles"]) == 1  # Flat O=H=L=C trailing stub merged cleanly
+        assert c_res["candles"][-1]["close"] == 25648.50  # Synced 1:1 with authoritative spot!
+        assert c_res["candles"][-1]["volume"] == 125000.0
+
+        audit_res = client.get("/audit/NIFTY")
+        assert audit_res.status_code == 200
+        audit_json = audit_res.json()
+        assert audit_json["symbol"] == "NIFTY"
+        assert "annualized_implied_carry_pct" in audit_json
+
+
+def test_groww_public_option_chain_preserves_untouched_broker_ltps() -> None:
+    """Verify fetch_groww_public_option_chain parses paise strikes, preserves exact broker LTPs, and scales OI/vol."""
+    from app.data_ingestor import fetch_groww_public_option_chain
+
+    future_iso = (get_today_ist() + timedelta(days=3)).strftime("%Y-%m-%d")
+    mock_groww_payload = {
+        "livePrice": {
+            "value": 25985.50,
+            "close": 25921.20,
+            "high": 26142.05,
+            "low": 25873.95,
+        },
+        "optionChain": {
+            "expiryDetailsDto": {
+                "currentExpiry": future_iso,
+                "expiryDates": [future_iso],
+                "expiryLotSize": 65,
+            },
+            "optionChains": [
+                {
+                    "strikePrice": 2595000,
+                    "callOption": {
+                        "strikePrice": 2595000,
+                        "marketLot": 65,
+                        "ltp": 56.55,
+                        "close": 58.50,
+                        "dayChange": -1.95,
+                        "dayChangePerc": -3.33,
+                        "openInterest": 155953,
+                        "prevOpenInterest": 57454,
+                        "volume": 325000,
+                    },
+                    "putOption": {
+                        "strikePrice": 2595000,
+                        "marketLot": 65,
+                        "ltp": 13.15,
+                        "close": 128.55,
+                        "dayChange": -115.40,
+                        "dayChangePerc": -89.77,
+                        "openInterest": 477062,
+                        "prevOpenInterest": 11312,
+                        "volume": 650000,
+                    },
+                },
+                {
+                    "strikePrice": 2600000,
+                    "callOption": {
+                        "strikePrice": 2600000,
+                        "marketLot": 65,
+                        "ltp": 26.45,
+                        "close": 42.15,
+                        "dayChange": -15.70,
+                        "dayChangePerc": -37.25,
+                        "openInterest": 583278,
+                        "prevOpenInterest": 205463,
+                        "volume": 1219993840,
+                    },
+                    "putOption": {
+                        "strikePrice": 2600000,
+                        "marketLot": 65,
+                        "ltp": 32.95,
+                        "close": 161.65,
+                        "dayChange": -128.70,
+                        "dayChangePerc": -79.62,
+                        "openInterest": 517907,
+                        "prevOpenInterest": 39578,
+                        "volume": 1518979020,
+                    },
+                },
+            ],
+        },
+    }
+
+    fake_resp = MagicMock(status_code=200)
+    fake_resp.json.return_value = mock_groww_payload
+    fake_sess = MagicMock()
+    fake_sess.get.return_value = fake_resp
+
+    with (
+        patch("app.data_ingestor._groww_public_session", fake_sess),
+        patch("app.data_ingestor._groww_public_session_ts", 1e18),
+        patch("app.data_ingestor._get_angelone_credentials", return_value=None),
+    ):
+        res = fetch_groww_public_option_chain("NIFTY")
+
+    assert res["data_source"] == "GROWW LIVE"
+    assert res["spot_price"] == 25985.50
+    assert res["previous_close"] == 25921.20
+    by_key = {(c["strike_price"], c["option_type"]): c for c in res["contracts"]}
+    assert by_key[(25950.0, "CE")]["ltp"] == 56.55
+    assert by_key[(25950.0, "PE")]["ltp"] == 13.15
+    assert by_key[(26000.0, "CE")]["ltp"] == 26.45
+    assert by_key[(26000.0, "CE")]["ltp_chg_pct"] == -37.25
+    assert by_key[(26000.0, "CE")]["open_interest"] == 583278 * 65
+    assert by_key[(26000.0, "CE")]["volume"] == 1219993840
+    assert by_key[(26000.0, "PE")]["ltp"] == 32.95
+    assert by_key[(26000.0, "PE")]["ltp_chg_pct"] == -79.62
+
+
 
 
 
