@@ -319,7 +319,7 @@ export function OptionPricerTab({
   symbol,
   indexMeta,
   form,
-  atmIvDecimal,
+  atmIvDecimal: _atmIvDecimal,
   strikesOi,
   hasWhatIfOverrides,
   onResetToLiveMarket,
@@ -396,9 +396,8 @@ export function OptionPricerTab({
   const valuationDiff =
     liveChainLtp > 0 ? Number((liveChainLtp - roundedModelPrice).toFixed(2)) : null
 
-  // ±1σ Expected Move Range: Spot ± Spot * ATM_IV * sqrt(T)
-  const coneVol = atmIvDecimal > 0 ? atmIvDecimal : effectiveSigma
-  const expectedMovePts = form.spot * Math.max(coneVol, 0.01) * Math.sqrt(tYears)
+  // ±1σ Expected Move Range dynamically bound to active pricer Volatility (σ) & Days to Expiry: Spot * active_sigma * sqrt(T)
+  const expectedMovePts = form.spot * Math.max(effectiveSigma, 0.01) * Math.sqrt(tYears)
   const lower1Sigma = Number((form.spot - expectedMovePts).toFixed(2))
   const upper1Sigma = Number((form.spot + expectedMovePts).toFixed(2))
 
@@ -619,7 +618,7 @@ export function OptionPricerTab({
           title="ν (₹ per 1% vol point) & Γ (Δ change per index point)"
         >
           <div className="text-[11px] font-semibold uppercase tracking-wider text-[#94A3B8]">
-            Vega (ν · ₹/1% IV) &amp; Γ
+            Vega (<span className="normal-case">ν</span> · ₹/1% IV) &amp; Γ
           </div>
           <div className="mt-2 font-mono text-2xl font-bold tabular-nums text-[#C084FC]">
             {formatINR(activeGreeks.vega)}
@@ -632,7 +631,17 @@ export function OptionPricerTab({
         {/* Card 6: Active Model Carry & ±1σ Expected Move */}
         <div className="glass-panel overflow-visible rounded-xl p-4 min-h-[118px] flex flex-col justify-between">
           <div className="text-[11px] font-semibold uppercase tracking-wider text-[#94A3B8]">
-            {isMerton ? 'Merton Carry S·e^(r-q)T' : 'BS Carry S·e^(rT) & ±1σ'}
+            {isMerton ? (
+              <>
+                Merton Carry S·<span className="normal-case">e^((r-q)T)</span> &amp;{' '}
+                <span className="normal-case">±1σ</span>
+              </>
+            ) : (
+              <>
+                BS Carry S·<span className="normal-case">e^(rT)</span> &amp;{' '}
+                <span className="normal-case">±1σ</span>
+              </>
+            )}
           </div>
           <div className="mt-2 font-mono text-xl font-bold tabular-nums text-[#F1F5F9]">
             {formatINR(modelImpliedCarryForward)}
@@ -824,7 +833,7 @@ export function OptionPricerTab({
             <div className="space-y-1">
               <div className="flex items-center justify-between text-[11px]">
                 <span className="uppercase tracking-wider text-[#94A3B8]">
-                  Volatility Input (σ)
+                  Volatility Input (<span className="normal-case">σ</span>)
                 </span>
                 <span className="font-mono text-xs font-semibold text-[#C084FC] tabular-nums">
                   {(effectiveSigma * 100).toFixed(2)}%
@@ -871,7 +880,7 @@ export function OptionPricerTab({
                   className="block truncate text-[10px] uppercase tracking-wider text-[#94A3B8]"
                   title="Annualized risk-free rate r (e.g. 0.068 = 6.80%)"
                 >
-                  Rate r (dec)
+                  Rate <span className="normal-case">r</span> (dec)
                 </span>
                 <input
                   type="number"
@@ -895,7 +904,7 @@ export function OptionPricerTab({
                       : 'Disabled (0.000) in Standard Black-Scholes (q = 0)'
                   }
                 >
-                  Div Yield q
+                  Div Yield <span className="normal-case">q</span>
                 </span>
                 <input
                   type="number"
@@ -1068,7 +1077,7 @@ export function OptionPricerTab({
                   label={(props) => (
                     <DeltaPsiReferenceMarker
                       viewBox={props.viewBox}
-                      text={`ΔΨ SPOT ${formatStrike(form.spot, 0)}`}
+                      text={`SPOT ${formatStrike(form.spot, 0)}`}
                       variant="spot"
                       placement="top"
                       align="center"
@@ -1085,7 +1094,7 @@ export function OptionPricerTab({
                       label={(props) => (
                         <DeltaPsiReferenceMarker
                           viewBox={props.viewBox}
-                          text={`ΔΨ BEP ${formatStrike(breakeven, 0)}`}
+                          text={`BEP ${formatStrike(breakeven, 0)}`}
                           variant="bep"
                           placement="bottom"
                           align="center"

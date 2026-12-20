@@ -835,14 +835,21 @@ def calculate_strategy_payoff_and_risk(
         return total
 
     if parsed_legs:
-        raw_pnls = [_expiry_raw_pnl(s_pt) for s_pt in dense_spots]
-        net_pnls = [val - total_statutory_costs for val in raw_pnls]
-        max_profit = max(raw_pnls)
-        max_loss = min(raw_pnls)
-        net_max_profit = max(net_pnls)
-        net_max_loss = min(net_pnls)
-        breakeven_points = _find_zero_crossings(dense_spots, raw_pnls)
-        net_breakeven_points = _find_zero_crossings(dense_spots, net_pnls)
+        all_strikes = sorted({float(l["strike"]) for l in parsed_legs})
+        upper_tail_spot = max(
+            max_grid,
+            (max(all_strikes) if all_strikes else spot_val) * 2.0,
+        )
+        critical_spots = sorted({0.0, *all_strikes, *dense_spots, round(upper_tail_spot, 4)})
+        crit_raw_pnls = [_expiry_raw_pnl(s_pt) for s_pt in critical_spots]
+        crit_net_pnls = [val - total_statutory_costs for val in crit_raw_pnls]
+
+        max_profit = max(crit_raw_pnls)
+        max_loss = min(crit_raw_pnls)
+        net_max_profit = max(crit_net_pnls)
+        net_max_loss = min(crit_net_pnls)
+        breakeven_points = _find_zero_crossings(critical_spots, crit_raw_pnls)
+        net_breakeven_points = _find_zero_crossings(critical_spots, crit_net_pnls)
 
         # Asymptotic slope check as S -> +inf for unlimited upside/downside flag
         upside_slope = sum(l["signed_qty"] for l in parsed_legs if l["option_type"] == "CE")

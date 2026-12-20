@@ -216,14 +216,16 @@ app = FastAPI(
 )
 
 def _build_cors_origins() -> list[str]:
-    """Build allowed CORS origins from FRONTEND_URL (Cloud Run / Firebase Hosting) + local dev."""
-    raw_env = os.getenv("FRONTEND_URL", "http://localhost:5173")
+    """Build allowed CORS origins from ALLOWED_ORIGINS (Firebase Hosting + local dev)."""
+    raw_allowed = os.getenv("ALLOWED_ORIGINS", "").strip()
+    raw_legacy = os.getenv("FRONTEND_URL", "").strip()
+    raw_env = raw_allowed or raw_legacy or "http://localhost:5173,http://127.0.0.1:5173"
     configured = [u.strip().rstrip("/") for u in raw_env.split(",") if u.strip()]
+    if "*" in configured:
+        return ["*"]
     defaults = [
         "http://localhost:5173",
         "http://127.0.0.1:5173",
-        "http://localhost:8080",
-        "http://127.0.0.1:8080",
     ]
     merged: list[str] = []
     for origin in [*configured, *defaults]:
@@ -232,10 +234,11 @@ def _build_cors_origins() -> list[str]:
     return merged
 
 
+_cors_origins = _build_cors_origins()
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=_build_cors_origins(),
-    allow_credentials=True,
+    allow_origins=_cors_origins,
+    allow_credentials=("*" not in _cors_origins),
     allow_methods=["*"],
     allow_headers=["*"],
 )

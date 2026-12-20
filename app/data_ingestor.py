@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, time as dt_time, timedelta, timezone
 import json
@@ -810,8 +811,8 @@ def fetch_intraday_candles(
                 prev_bar["volume"] = round(float(prev_bar["volume"]) + float(tail["volume"]), 2)
                 candles.pop()
 
-        # Anchor the final bar's close to the authoritative option-chain / stream spot price so header,
-        # option chain, and candlestick chart share the exact same closing/live index print 1:1.
+        # Anchor the series cleanly to the authoritative option-chain / stream spot price without
+        # creating an artificial single-bar vertical drop when Yahoo Finance has a baseline feed offset.
         auth_state = market_stream_manager._states.get(clean_symbol)
         if (
             candles
@@ -821,15 +822,43 @@ def fetch_intraday_candles(
         ):
             auth_spot = round(float(auth_state.current_spot), 2)
             last_bar = candles[-1]
-            if (
-                len(candles) >= 2
-                and abs(float(last_bar["high"]) - float(last_bar["low"])) < 1e-6
-                and abs(float(last_bar["open"]) - auth_spot) < 1e-6
-            ):
-                last_bar["open"] = round(float(candles[-2]["close"]), 2)
-            last_bar["close"] = auth_spot
-            last_bar["high"] = round(max(float(last_bar["high"]), float(last_bar["open"]), auth_spot), 2)
-            last_bar["low"] = round(min(float(last_bar["low"]), float(last_bar["open"]), auth_spot), 2)
+            raw_last_close = float(last_bar["close"])
+            offset = round(auth_spot - raw_last_close, 2)
+            if abs(offset) > 5.0 and (not is_market_open_ist() or norm_interval != "1d"):
+                if norm_interval == "1d":
+                    target_indices: Sequence[int] = range(len(candles))
+                else:
+                    last_day_ist = datetime.fromtimestamp(int(last_bar["time"]), tz=IST_ZONE).date()
+                    session_idxs = [
+                        idx
+                        for idx, bar in enumerate(candles)
+                        if datetime.fromtimestamp(int(bar["time"]), tz=IST_ZONE).date() == last_day_ist
+                    ]
+                    target_indices = session_idxs if session_idxs else range(len(candles))
+                for idx in target_indices:
+                    b_ref = candles[idx]
+                    new_o = round(max(1.0, float(b_ref["open"]) + offset), 2)
+                    new_c = (
+                        auth_spot
+                        if idx == len(candles) - 1
+                        else round(max(1.0, float(b_ref["close"]) + offset), 2)
+                    )
+                    new_h = round(max(float(b_ref["high"]) + offset, new_o, new_c), 2)
+                    new_l = round(max(1.0, min(float(b_ref["low"]) + offset, new_o, new_c)), 2)
+                    b_ref["open"] = new_o
+                    b_ref["close"] = new_c
+                    b_ref["high"] = new_h
+                    b_ref["low"] = new_l
+            else:
+                if (
+                    len(candles) >= 2
+                    and abs(float(last_bar["high"]) - float(last_bar["low"])) < 1e-6
+                    and abs(float(last_bar["open"]) - auth_spot) < 1e-6
+                ):
+                    last_bar["open"] = round(float(candles[-2]["close"]), 2)
+                last_bar["close"] = auth_spot
+                last_bar["high"] = round(max(float(last_bar["high"]), float(last_bar["open"]), auth_spot), 2)
+                last_bar["low"] = round(min(float(last_bar["low"]), float(last_bar["open"]), auth_spot), 2)
 
         # Cash index tickers (^NSEI, ^BSESN) often report 0 intraday volume on Yahoo;
         # synthesize proportional activity volume only when every bar has 0 volume so the histogram pane renders cleanly.

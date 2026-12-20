@@ -496,4 +496,45 @@ def test_black_scholes_vs_merton_bsm_and_ce_pe_separation() -> None:
     assert api_merton_ce["price"] != api_merton_pe["price"]
 
 
+def test_long_put_analytical_max_profit_at_zero_spot() -> None:
+    """Verify Long 25,750 PE (1 lot = 65u, entry ₹96.50) evaluates exact max_profit at S = 0 (₹16.67 L)."""
+    res = calculate_strategy_payoff_and_risk(
+        legs=[
+            {
+                "strike": 25750.0,
+                "option_type": "PE",
+                "signed_qty": 65,
+                "entry_price": 96.50,
+                "live_ltp": 96.50,
+                "iv": 0.125,
+            }
+        ],
+        spot=25728.55,
+        forward=25773.00,
+        T=4.0 / 365.0,
+        confidence_level=0.99,
+        annual_vol=0.125,
+    )
+
+    expected_raw_max_profit = (25750.0 - 96.50) * 65.0
+    assert res["unlimited_profit"] is False
+    assert res["unlimited_loss"] is False
+    assert math.isclose(res["max_profit"], expected_raw_max_profit, abs_tol=1e-2)
+    assert math.isclose(res["total_statutory_costs"], 26.39, abs_tol=1e-2)
+    assert math.isclose(
+        res["net_max_profit"],
+        expected_raw_max_profit - res["total_statutory_costs"],
+        abs_tol=0.05,
+    )
+    assert round(res["net_max_profit"] / 1e5, 2) == 16.67
+    assert math.isclose(res["max_loss"], -96.50 * 65.0, abs_tol=1e-2)
+    assert len(res["net_breakeven_points"]) == 1
+    assert math.isclose(
+        res["net_breakeven_points"][0],
+        25750.0 - 96.50 - (res["total_statutory_costs"] / 65.0),
+        abs_tol=0.05,
+    )
+
+
+
 

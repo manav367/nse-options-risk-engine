@@ -711,18 +711,16 @@ export function OptionChainTab({
                 <span className="inline-block h-2.5 w-2.5 rounded-xs bg-indigo-500/25 border border-indigo-400/70" />
                 Put OI Depth
               </span>
-              {isPlaybackSnapshot ? (
-                <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-400/35 px-2 py-0.5 text-[10px] font-semibold text-amber-200/90 glass-badge">
-                  <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
-                  Playback Snapshot — Dec 2026
+              {marketStatus === 'OPEN' && !isPlaybackSnapshot ? (
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-[#00E5A0]/35 bg-[#00E5A0]/10 px-2.5 py-0.5 font-mono text-[10px] font-semibold text-[#00E5A0]">
+                  <span className="h-1.5 w-1.5 rounded-full bg-[#00E5A0]" />
+                  NSE/BSE LIVE
                 </span>
               ) : (
-                analytics?.data_source && (
-                  <span className="inline-flex items-center gap-1.5 rounded-full border border-[#00E5A0]/35 bg-[#00E5A0]/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-[#00E5A0]">
-                    <span className="h-1.5 w-1.5 rounded-full bg-[#00E5A0]" />
-                    {analytics.data_source}
-                  </span>
-                )
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/35 bg-amber-500/10 px-2.5 py-0.5 font-mono text-[10px] font-semibold text-amber-200/90">
+                  <span className="h-1.5 w-1.5 rounded-full bg-amber-400/85" />
+                  NSE/BSE LAST CLOSE
+                </span>
               )}
             </div>
           ) : (
@@ -735,18 +733,16 @@ export function OptionChainTab({
                   {greekScale === 'lot' ? `1 Lot (×${lotSize} units)` : 'Per 1 Unit'}
                 </strong>
               </span>
-              {isPlaybackSnapshot ? (
-                <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-400/35 px-2 py-0.5 text-[10px] font-semibold text-amber-200/90 glass-badge">
-                  <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
-                  Playback Snapshot — Dec 2026
+              {marketStatus === 'OPEN' && !isPlaybackSnapshot ? (
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-[#00E5A0]/35 bg-[#00E5A0]/10 px-2.5 py-0.5 font-mono text-[10px] font-semibold text-[#00E5A0]">
+                  <span className="h-1.5 w-1.5 rounded-full bg-[#00E5A0]" />
+                  NSE/BSE LIVE
                 </span>
               ) : (
-                analytics?.data_source && (
-                  <span className="inline-flex items-center gap-1.5 rounded-full border border-[#00E5A0]/35 bg-[#00E5A0]/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-[#00E5A0]">
-                    <span className="h-1.5 w-1.5 rounded-full bg-[#00E5A0]" />
-                    {analytics.data_source}
-                  </span>
-                )
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/35 bg-amber-500/10 px-2.5 py-0.5 font-mono text-[10px] font-semibold text-amber-200/90">
+                  <span className="h-1.5 w-1.5 rounded-full bg-amber-400/85" />
+                  NSE/BSE LAST CLOSE
+                </span>
               )}
             </div>
           )}

@@ -404,7 +404,7 @@ export function PortfolioVarTab({
           </div>
           <div className="mt-1.5 font-mono text-base font-bold text-[#38BDF8] tabular-nums">
             {netBreakevens.length > 0
-              ? netBreakevens.map((b) => formatStrike(b, 1)).join(' · ')
+              ? netBreakevens.map((b) => formatStrike(b, 2)).join(' · ')
               : '—'}
           </div>
           <div className="mt-1 font-mono text-[10px] text-[#94A3B8] tabular-nums">
@@ -492,45 +492,57 @@ export function PortfolioVarTab({
             <span>Net Book Greeks</span>
             <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-[#C084FC]" />
           </div>
-          <div className="mt-1 grid grid-cols-2 gap-x-2 gap-y-1 font-mono text-[11px] tabular-nums">
-            <span title="Δ (index units): Net equivalent index share exposure">
-              Δ <small className="text-[9px] text-[#64748B]">(idx u)</small>:{' '}
-              <strong className="text-[#38BDF8]">
+          <div className="mt-1.5 grid grid-cols-2 gap-x-3 gap-y-1.5 font-mono text-[11px] tabular-nums">
+            <div
+              className="flex items-baseline justify-between gap-1 whitespace-nowrap"
+              title="Δ (index units): Net equivalent index share exposure"
+            >
+              <span className="text-[#94A3B8]">Δ</span>
+              <strong className="whitespace-nowrap text-[#38BDF8]">
                 {strategyResult ? strategyResult.net_delta.toFixed(2) : '—'}
               </strong>
-            </span>
-            <span title="Γ (Δ change per index point): Convexity sensitivity per 1-pt spot move">
-              Γ <small className="text-[9px] text-[#64748B]">(Δ/pt)</small>:{' '}
+            </div>
+            <div
+              className="flex items-baseline justify-between gap-1 whitespace-nowrap"
+              title="Γ (Δ change per index point): Convexity sensitivity per 1-pt spot move"
+            >
+              <span className="text-[#94A3B8]">Γ</span>
               <strong
-                className={
+                className={`whitespace-nowrap ${
                   (strategyResult?.net_gamma ?? 0) < 0 ? 'text-[#FF3B5C]' : 'text-[#00E5A0]'
-                }
+                }`}
               >
                 {strategyResult ? strategyResult.net_gamma.toFixed(4) : '—'}
               </strong>
-            </span>
-            <span title="Θ (₹/day time decay): Net daily calendar theta in INR">
-              Θ <small className="text-[9px] text-[#64748B]">(₹/day)</small>:{' '}
+            </div>
+            <div
+              className="flex items-baseline justify-between gap-1 whitespace-nowrap"
+              title="Θ (₹/day time decay): Net daily calendar theta in INR"
+            >
+              <span className="text-[#94A3B8]">Θ</span>
               <strong
-                className={
+                className={`whitespace-nowrap ${
                   (strategyResult?.net_theta_daily ?? 0) >= 0
                     ? 'text-[#00E5A0]'
                     : 'text-[#FF3B5C]'
-                }
+                }`}
               >
                 {strategyResult
                   ? formatCompactINR(strategyResult.net_theta_daily, { decimals: 0, signed: true })
                   : '—'}
               </strong>
-            </span>
-            <span title="ν (₹ per 1% vol point): Net P&L sensitivity per +1% IV shift">
-              ν <small className="text-[9px] text-[#64748B]">(₹/1% IV)</small>:{' '}
-              <strong className="text-[#C084FC]">
+            </div>
+            <div
+              className="flex items-baseline justify-between gap-1 whitespace-nowrap"
+              title="ν (₹ per 1% vol point): Net P&L sensitivity per +1% IV shift"
+            >
+              <span className="text-[#94A3B8]">ν</span>
+              <strong className="whitespace-nowrap text-[#C084FC]">
                 {strategyResult
                   ? formatCompactINR(strategyResult.net_vega, { decimals: 0, signed: true })
                   : '—'}
               </strong>
-            </span>
+            </div>
           </div>
           <div className="mt-1 font-mono text-[10px] text-[#64748B] tabular-nums">
             Syn Fut F: {formatINR(effectiveForward)}
@@ -593,23 +605,15 @@ export function PortfolioVarTab({
                 <span className="font-mono text-[10px] uppercase tracking-wider text-[#94A3B8]">
                   What-If Spot: {formatINR(portfolioSpot)}
                 </span>
-                <button
-                  type="button"
-                  onClick={onToggleSpotLock}
-                  className={`rounded px-1.5 py-0.5 font-mono text-[9px] font-semibold cursor-pointer ${
-                    spotLocked
-                      ? 'bg-[#171D2B] text-[#F59E0B] border border-[#F59E0B]/40'
-                      : isMarketLive
-                        ? 'bg-[#00B4D8]/20 text-[#38BDF8] border border-[#00B4D8]/50'
-                        : 'bg-amber-500/10 text-amber-200/85 border border-amber-500/35'
-                  }`}
-                >
-                  {spotLocked
-                    ? 'LOCKED · UNLOCK'
-                    : isMarketLive
-                      ? 'LIVE WS'
-                      : 'LAST CLOSE (3:30 PM IST)'}
-                </button>
+                {spotLocked && (
+                  <button
+                    type="button"
+                    onClick={onToggleSpotLock}
+                    className="rounded px-1.5 py-0.5 font-mono text-[9px] font-semibold bg-[#171D2B] text-[#F59E0B] border border-[#F59E0B]/40 cursor-pointer"
+                  >
+                    LOCKED · UNLOCK
+                  </button>
+                )}
               </div>
               <input
                 type="range"
@@ -624,7 +628,9 @@ export function PortfolioVarTab({
 
             <div className="space-y-1">
               <div className="flex items-center justify-between font-mono text-[10px] uppercase tracking-wider text-[#94A3B8]">
-                <span>ATM Vol Ref (σ): {(annualVol * 100).toFixed(2)}%</span>
+                <span>
+                  ATM Vol Ref (<span className="normal-case">σ</span>): {(annualVol * 100).toFixed(2)}%
+                </span>
                 {loading && <span className="text-[#A855F7] font-semibold">SYNCING...</span>}
               </div>
               <input
@@ -785,7 +791,7 @@ export function PortfolioVarTab({
             <div className="flex items-center gap-2">
               <TrendingUp className="h-4 w-4 text-[#00B4D8]" />
               <h2 className="text-xs font-semibold uppercase tracking-wider text-[#F1F5F9]">
-                Strategy Payoff &amp; ±1σ Expected Move Cone
+                Strategy Payoff &amp; <span className="normal-case">±1σ</span> Expected Move Cone
               </h2>
             </div>
             {strategyResult && (
@@ -796,11 +802,11 @@ export function PortfolioVarTab({
             )}
           </div>
 
-          <div className="my-3 h-[320px] w-full flex-1">
+          <div className="my-3 min-h-[270px] h-[330px] w-full flex-1">
             <ResponsiveContainer width="100%" height="100%">
               <ComposedChart
                 data={payoffCurve}
-                margin={{ top: 28, right: 18, left: 10, bottom: 14 }}
+                margin={{ top: 24, right: 20, left: 10, bottom: 16 }}
               >
                 <defs>
                   <linearGradient id="strategyPayoffFill" x1="0" y1="0" x2="0" y2="1">
@@ -873,7 +879,8 @@ export function PortfolioVarTab({
                           text={`${Math.round(confidenceLevel * 100)}% VaR`}
                           variant="var_tail"
                           placement="top"
-                          align="right"
+                          align="left"
+                          dy={22}
                         />
                       )}
                     />
@@ -886,33 +893,49 @@ export function PortfolioVarTab({
                   label={(props) => (
                     <DeltaPsiReferenceMarker
                       viewBox={props.viewBox}
-                      text={`ΔΨ ${spotLocked ? 'SPOT' : 'FWD'} ${formatStrike(effectiveForward, 0)}`}
+                      text={`${spotLocked ? 'SPOT' : 'FWD'} ${formatStrike(effectiveForward, 0)}`}
                       variant="spot"
                       placement="top"
                       align="center"
+                      dy={0}
                     />
                   )}
                 />
-                {netBreakevens
-                  .filter((b) => b >= spotAxis.minX && b <= spotAxis.maxX)
-                  .slice(0, 2)
-                  .map((bep, idx) => (
-                    <ReferenceLine
-                      key={`bep-${bep}`}
-                      x={bep}
-                      stroke="#00E5A0"
-                      strokeDasharray="3 3"
-                      label={(props) => (
-                        <DeltaPsiReferenceMarker
-                          viewBox={props.viewBox}
-                          text={`ΔΨ BEP ${formatStrike(bep, 0)}`}
-                          variant="bep"
-                          placement="bottom"
-                          align={idx === 0 ? 'left' : 'right'}
-                        />
-                      )}
-                    />
-                  ))}
+                {(() => {
+                  const visibleBeps = netBreakevens
+                    .filter((b) => b >= spotAxis.minX && b <= spotAxis.maxX)
+                    .slice(0, 2)
+                  const spanX = Math.max(spotAxis.maxX - spotAxis.minX, 1)
+                  return visibleBeps.map((bep, idx) => {
+                    const closePair =
+                      visibleBeps.length === 2 &&
+                      Math.abs(visibleBeps[1] - visibleBeps[0]) / spanX < 0.22
+                    return (
+                      <ReferenceLine
+                        key={`bep-${bep}`}
+                        x={bep}
+                        stroke="#00E5A0"
+                        strokeDasharray="3 3"
+                        label={(props) => (
+                          <DeltaPsiReferenceMarker
+                            viewBox={props.viewBox}
+                            text={`BEP ${formatStrike(bep, 0)}`}
+                            variant="bep"
+                            placement="bottom"
+                            align={
+                              visibleBeps.length === 1
+                                ? 'center'
+                                : idx === 0
+                                  ? 'left'
+                                  : 'right'
+                            }
+                            dy={closePair && idx === 1 ? -21 : 0}
+                          />
+                        )}
+                      />
+                    )
+                  })
+                })()}
                 <Area
                   isAnimationActive={false}
                   type="monotone"

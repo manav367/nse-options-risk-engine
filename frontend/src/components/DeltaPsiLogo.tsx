@@ -59,11 +59,12 @@ export interface DeltaPsiMarkerProps {
   variant: 'spot' | 'bep' | 'var_tail'
   placement?: 'top' | 'bottom'
   align?: 'left' | 'right' | 'center'
+  dy?: number
 }
 
 /**
- * Custom Recharts <ReferenceLine> SVG marker stamping Spot/Forward, Breakeven, and 99% VaR Tail boundaries
- * with Δ triangular endpoints and a mini straddle-V badge.
+ * Clean Recharts <ReferenceLine> SVG marker stamping Spot/Forward, Breakeven, and VaR Tail boundaries
+ * with compact non-overlapping pill badges.
  */
 export function DeltaPsiReferenceMarker({
   viewBox,
@@ -71,6 +72,7 @@ export function DeltaPsiReferenceMarker({
   variant,
   placement = 'top',
   align = 'center',
+  dy = 0,
 }: DeltaPsiMarkerProps): ReactElement | null {
   const x = viewBox?.x ?? 0
   const y = viewBox?.y ?? 0
@@ -82,26 +84,27 @@ export function DeltaPsiReferenceMarker({
       ? {
           stroke: '#00E5A0',
           text: '#00E5A0',
-          bg: 'rgba(5, 7, 12, 0.90)',
+          bg: 'rgba(5, 7, 12, 0.92)',
           border: 'rgba(0, 229, 160, 0.55)',
         }
       : variant === 'var_tail'
         ? {
             stroke: '#FF3B5C',
             text: '#FF3B5C',
-            bg: 'rgba(5, 7, 12, 0.90)',
+            bg: 'rgba(5, 7, 12, 0.92)',
             border: 'rgba(255, 59, 92, 0.55)',
           }
         : {
             stroke: '#00B4D8',
             text: '#F1F5F9',
-            bg: 'rgba(5, 7, 12, 0.90)',
+            bg: 'rgba(5, 7, 12, 0.92)',
             border: 'rgba(0, 180, 216, 0.60)',
           }
 
-  const badgeWidth = Math.max(76, text.length * 6.2 + 24)
-  const badgeHeight = 18
-  const anchorY = placement === 'top' ? y + 2 : y + height - badgeHeight - 4
+  const badgeWidth = Math.max(54, text.length * 6.0 + 14)
+  const badgeHeight = 17
+  const baseRectY =
+    placement === 'top' ? y + 6 + dy : y + height - badgeHeight - 6 + dy
   const triTipY = placement === 'top' ? y + 1 : y + height - 1
 
   let badgeX = x - badgeWidth / 2
@@ -110,23 +113,21 @@ export function DeltaPsiReferenceMarker({
 
   return (
     <g className="select-none pointer-events-none">
-      {/* Signature Δ triangular endpoint stamped directly onto the reference boundary */}
       {placement === 'top' ? (
         <polygon
-          points={`${x},${triTipY + 6} ${x - 4.5},${triTipY - 2} ${x + 4.5},${triTipY - 2}`}
+          points={`${x},${triTipY + 5} ${x - 4},${triTipY - 1} ${x + 4},${triTipY - 1}`}
           fill={palette.stroke}
         />
       ) : (
         <polygon
-          points={`${x},${triTipY - 6} ${x - 4.5},${triTipY + 2} ${x + 4.5},${triTipY + 2}`}
+          points={`${x},${triTipY - 5} ${x - 4},${triTipY + 1} ${x + 4},${triTipY + 1}`}
           fill={palette.stroke}
         />
       )}
 
-      {/* Translucent Obsidian Pill with Straddle-V Glyph */}
       <rect
         x={badgeX}
-        y={placement === 'top' ? anchorY + 6 : anchorY - 4}
+        y={baseRectY}
         width={badgeWidth}
         height={badgeHeight}
         rx={4}
@@ -135,19 +136,10 @@ export function DeltaPsiReferenceMarker({
         strokeWidth={1}
       />
 
-      {/* Mini Straddle Payoff V-curve + Δ glyph inside pill */}
-      <path
-        d={`M ${badgeX + 5} ${(placement === 'top' ? anchorY + 6 : anchorY - 4) + 6} L ${badgeX + 9} ${(placement === 'top' ? anchorY + 6 : anchorY - 4) + 12.5} L ${badgeX + 13.5} ${(placement === 'top' ? anchorY + 6 : anchorY - 4) + 5.5}`}
-        stroke={variant === 'var_tail' ? '#FF3B5C' : '#00E5A0'}
-        strokeWidth={1.45}
-        fill="none"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-
       <text
-        x={badgeX + 17.5}
-        y={(placement === 'top' ? anchorY + 6 : anchorY - 4) + 12.5}
+        x={badgeX + badgeWidth / 2}
+        y={baseRectY + 11.8}
+        textAnchor="middle"
         fill={palette.text}
         fontSize={9.5}
         fontWeight={700}

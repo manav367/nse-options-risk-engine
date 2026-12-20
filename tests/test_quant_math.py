@@ -202,8 +202,10 @@ def test_short_1lot_atm_nifty_straddle_risk() -> None:
     assert summary["delta_gamma_var_inr"] > summary["delta_normal_var_inr"]
 
 
-def test_health_endpoint() -> None:
-    """Verify FastAPI /health probe returns 200 OK with market_status and timestamp_ist."""
+def test_health_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify FastAPI /health probe returns 200 OK and ALLOWED_ORIGINS configures Firebase CORS domains."""
+    from app.main import _build_cors_origins
+
     client = TestClient(app)
     response = client.get("/health")
     assert response.status_code == 200
@@ -211,6 +213,16 @@ def test_health_endpoint() -> None:
     assert body["status"] == "ok"
     assert body["market_status"] in {"OPEN", "CLOSED"}
     assert "IST" in body["timestamp_ist"]
+
+    monkeypatch.setenv(
+        "ALLOWED_ORIGINS",
+        "https://nse-risk-prod.web.app, https://nse-risk-prod.firebaseapp.com/",
+    )
+    origins = _build_cors_origins()
+    assert "https://nse-risk-prod.web.app" in origins
+    assert "https://nse-risk-prod.firebaseapp.com" in origins
+    assert "http://localhost:5173" in origins
+    assert "http://127.0.0.1:5173" in origins
 
 
 def test_fastapi_full_pipeline_integration(isolated_client: TestClient) -> None:

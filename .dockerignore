@@ -1,34 +1,36 @@
-# Python virtual environments & bytecode
+# Python virtual environments & bytecode caches
 .venv/
 venv/
 env/
 __pycache__/
+**/__pycache__/
 *.py[cod]
 *$py.class
 *.pyo
 
-# Local SQLite databases & journals
+# Frontend dependencies & build artifacts
+node_modules/
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Git, CI, & local environment secrets
+.git/
+.gitignore
+.github/
+.env
+.env.*
+
+# Test suites, caches, local SQLite DBs, & runtime logs
+tests/
+docs/
+logs/
+*.log
 *.db
 *.sqlite3
 *.db-journal
 *.db-wal
 *.db-shm
-
-# Secrets & local environment files
-.env
-.env.*
-!.env.example
-
-# Version control, CI, & test artifacts
-.git/
-.github/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
-tests/
-
-# Frontend dependencies & build outputs
-node_modules/
-frontend/node_modules/
-frontend/dist/
-frontend/.vite/
