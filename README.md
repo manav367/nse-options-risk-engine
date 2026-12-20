@@ -1,228 +1,158 @@
-# NSE Options Risk Engine & Trading Terminal
+# NSE/BSE Options Pricing & Risk Analytics Terminal
 
-Full-stack quantitative options pricing, portfolio Value-at-Risk (VaR), and market-structure analytics platform built with **FastAPI**, **SciPy**, **SQLAlchemy**, **Yahoo Finance (`yfinance`)**, and a **React + TypeScript + Tailwind CSS + Recharts** institutional trading terminal for National Stock Exchange of India (NSE) equity index derivatives.
+Real-time options pricing, multi-leg portfolio Value-at-Risk (VaR), option chain analytics, and fullscreen technical charting terminal for Indian equity index derivatives (`NIFTY`, `BANKNIFTY`, `FINNIFTY`, `MIDCPNIFTY`, `SENSEX`, `BANKEX`).
 
----
-
-## Key Capabilities
-
-- **Black-Scholes-Merton Pricing & Analytical Greeks (`app/quant_math.py`)**:
-  - European Call (`CE`) and Put (`PE`) valuation benchmarked to the RBI T-bill risk-free rate (`r = 0.068`).
-  - Analytical `delta`, `gamma`, daily `theta` (`/ 365`), `vega` (per `+1%` vol move), and `rho` (per `+1%` rate move), with clean handling of `T <= 0` and `sigma <= 0` boundary regimes.
-- **Brent Root-Finding Implied Volatility Solver (`app/quant_math.py`)**:
-  - Solves annualized implied volatility across `[1e-4, 5.0]` via `scipy.optimize.brentq` with safe no-arbitrage and intrinsic-value guards.
-- **1-Day 99% Delta-Normal & Delta-Gamma VaR (`app/risk_engine.py`)**:
-  - Calibrated for **2026 NSE lot sizes** (**NIFTY = 65**, **BANKNIFTY = 30**).
-  - Aggregates mark-to-market INR valuation and net portfolio sensitivities (`delta`, `gamma`, `theta_daily_inr`, `vega_1pct_inr`).
-  - Computes 252-trading-day scaled linear `delta_normal_var_inr` alongside second-order Taylor `delta_gamma_var_inr` (`delta * dS + 0.5 * gamma * dS^2`) evaluated across both `+expected_shock` and `-expected_shock` to capture short-gamma convexity tail risk.
-- **Live `yfinance` Spot/RV + NSE Option Chain ETL & SQL CTE Analytics (`app/data_ingestor.py`, `app/database.py`)**:
-  - Pulls live underlying spot prices and 30-day annualized realized volatility (`std(log_returns) * sqrt(252)`) for NIFTY (`^NSEI`) and BANKNIFTY (`^NSEBANK`) via `yfinance`.
-  - Scrapes live NSE option chains via `nsepython` (`±800` pts / `50`-pt step for NIFTY; `±1500` pts / `100`-pt step for BANKNIFTY), enriches every strike with BSM IV and Greeks, and falls back seamlessly to a calibrated volatility-skew chain centered around the real `yfinance` spot price off-market or in CI.
-  - Raw SQL CTE (`WITH latest_batch AS ...`) computes `total_put_oi`, `total_call_oi`, `pcr_oi` (Put-Call Ratio), `max_call_oi_strike` (resistance), `max_put_oi_strike` (support), and strike-level `strikes_oi` breakdowns.
-- **Institutional Dark-Mode React + TypeScript Terminal (`frontend/`)**:
-  - **Tab 1 — Option Pricer & Payoff**: Interactive BSM inputs, 6 Greek KPI cards, and split-gradient Recharts `AreaChart` across Spot ± 1,000 points.
-  - **Tab 2 — Portfolio & Delta-Gamma VaR**: Multi-leg position book (pre-loaded Short 2-Lot NIFTY ATM Straddle `-130` CE/PE), Net Greeks summary, and Recharts `BarChart` comparing Delta-Normal vs. Delta-Gamma VaR.
-  - **Tab 3 — NSE Option Chain & SQL Analytics**: One-click ETL trigger, PCR / Support / Resistance KPIs, and grouped Call vs. Put Open Interest `BarChart`.
+[![CI](https://github.com/manav367/nse-options-risk-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/manav367/nse-options-risk-engine/actions/workflows/ci.yml)
+![Python 3.11](https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)
+![React + TypeScript](https://img.shields.io/badge/React_19-TypeScript-3178C6?logo=typescript&logoColor=white)
+![Docker](https://img.shields.io/badge/Docker-Ready-2496ED?logo=docker&logoColor=white)
 
 ---
 
-## System Architecture
+## Key Features
+
+- **Pricing & Greeks Engine (`app/quant_math.py`, `app/risk_engine.py`)**
+  - Side-by-side **Standard Black-Scholes (`q = 0`)** vs. **Merton BSM (`q = 1.2%`)** valuation with `₹0.05` exchange tick-size compliance and bounded Brent root-finding (`[0.01, 5.0]`) implied volatility solvers.
+  - **Discounted Fischer Black (1976)** forward option pricing and analytical Greeks (`Δ`, `Γ`, daily `Θ`, `ν`, `ρ`) anchored to the option-implied synthetic forward (`F = K + e^{rT}(C - P)`, reducing to `F ≈ K + C - P` on near-dated weekly expiries) with OTM-to-ITM put-call parity IV inheritance.
+  - Calibrated for **2026 NSE & BSE lot sizes and strike intervals**: `NIFTY` (`65`, `50`-pt), `BANKNIFTY` (`30`, `100`-pt), `FINNIFTY` (`60`, `50`-pt), `MIDCPNIFTY` (`120`, `25`-pt), `SENSEX` (`20`, `100`-pt), and `BANKEX` (`30`, `100`-pt).
+
+- **Portfolio Risk & Value-at-Risk (`app/risk_engine.py`, `PortfolioVarTab.tsx`)**
+  - Multi-leg strategy builder (`Long Call`, `Long Put`, `Short Straddle`, `Iron Condor`, `Bull Call Spread`, `Bear Put Spread`, plus 1-click `B`/`S` staging directly from the option chain).
+  - Exact piecewise-linear analytical `Max Profit`, `Max Loss`, and net breakevens evaluated across all critical inflection points (`S = 0`, all leg strikes `K_i`, and `S -> ∞`), net of full Indian F&O statutory charges (`0.15%` sell-side STT, NSE transaction fees, SEBI turnover fees, buy-side stamp duty, brokerage, and `18%` GST) and SPAN + Exposure clearing margin estimates.
+  - Side-by-side **1-Day 95% / 99% Delta-Normal VaR**, **second-order Taylor Delta-Gamma VaR** (`Δ·dS + 0.5·Γ·dS²`), and **Full Black-76 Scenario Revaluation**, plus a `7 × 3` Spot × Implied Volatility stress matrix (`-3%..+3%` spot × `-4..+4` IV pts) exposing short-gamma convexity tail risk where linear Delta-Normal VaR under-reports loss.
+
+- **Live Option Chain & Fullscreen Pro Index Chart (`OptionChainTab.tsx`, `LiveIndexChart.tsx`)**
+  - Dual-loop live streaming over WebSocket (`/ws/market/{symbol}?expiry=...`): `1.0s` official index spot updates and `2.0s` official option chain updates (`Standard` OI/Volume view and `Black-76 Forward Greeks` Per-Unit / Per-Lot view), PCR, Max Pain, Call/Put OI walls, and ATM Theta decay.
+  - Fullscreen expandable TradingView Lightweight Charts v5 workspace (`Esc` to exit) activating technical overlays (`EMA 9/20/50/200`, `SMA 20/50`, `09:15 IST` session-reset `Intraday VWAP`, `Bollinger Bands (20, 2)`, `Supertrend (10, 3)`), candle transforms (`Candles | Hollow | Heikin-Ashi | Line`), session levels (`PDH / PDL / PDC`, `Max Pain`, `OI Walls`), time-synchronized `RSI (14)` and `MACD (12, 26, 9)` oscillator sub-panes, and an 8-tool coordinate-synced SVG drawing engine (`ChartDrawingOverlay.tsx`) with `Magnet Mode` OHLC snapping.
+
+- **Data Integrity & Market Realism (`app/data_ingestor.py`, `app/reconciliation.py`)**
+  - Primary ingestion from official NSE (`option-chain-v3`, `/api/allIndices`) and BSE endpoints, optional broker feed credentials (`Angel One`, `Groww`, `Upstox`), and a parity-calibrated 6-index settled snapshot (`app/data/fallback_snapshot.json`) for deterministic off-market and offline execution.
+  - Automated market-data invariant audit (`/audit/{symbol}`) verifying put-call parity residuals, annualized implied carry bounds, previous-close percentage bases, strike monotonicity, and spot-to-candlestick close synchronization.
+
+---
+
+## Why Three Pricing Models? (Quant Design Note)
+
+| Model | Forward / Drift Assumption | Formula Core (Call) | Why It Is Included |
+| :--- | :--- | :--- | :--- |
+| **Black-Scholes (`q = 0`)** | Spot carries at pure risk-free rate `r` with zero cash payouts (`F = S·e^{rT}`). | `S·N(d₁) - K·e^{-rT}·N(d₂)` | Textbook 1973 baseline; isolates the exact pricing and delta impact of ignoring index constituent dividends. |
+| **Merton BSM (`q = 1.2%`)** | Continuous dividend yield `q` reduces forward drift (`F = S·e^{(r - q)T}`). | `S·e^{-qT}·N(d₁) - K·e^{-rT}·N(d₂)` | Captures NIFTY/SENSEX constituent dividend drag in single-contract fair-value vs. market-LTP comparisons (`Tab 1`). |
+| **Black-76 (Synthetic Forward)** | Directly prices off market-implied parity forward `F = K_atm + e^{rT}(C_atm - P_atm)`. | `e^{-rT}·[F·N(d₁) - K·N(d₂)]` | Eliminates dividend-timing guesswork and repo-rate skew; aligns ATM Call/Put IVs and powers full-chain Greeks & portfolio VaR (`Tabs 2 & 3`). |
+
+---
+
+## Architecture & Tech Stack
 
 ```text
-+-----------------------------------------------------------------------+
-|          Yahoo Finance (^NSEI / ^NSEBANK) + NSE Live (nsepython)      |
-|       Fallback: Real Spot + Calibrated Volatility-Skew Chain          |
-+-----------------------------------+-----------------------------------+
-                                    |
-                                    v
-+-----------------------------------------------------------------------+
-|                   ETL & Quant Enrichment Layer                        |
-|    app/data_ingestor.py  <--->  app/quant_math.py (BSM + brentq IV)   |
-|    - 30D Realized Volatility & Strike Window Filtering                |
-|    - Solve Implied Volatility & compute analytical Delta / Gamma      |
-+-----------------------------------+-----------------------------------+
-                                    |
-                                    v
-+-----------------------------------------------------------------------+
-|                    SQL Persistence & CTE Analytics                    |
-|    app/database.py  (SQLite nse_options.db / PostgreSQL)              |
-|    - Table: option_chain_snapshots                                    |
-|    - CTE:   WITH latest_batch AS (...) -> PCR, Support & Strikes OI   |
-+-----------------------------------+-----------------------------------+
-                                    |
-                                    v
-+-----------------------------------------------------------------------+
-|                     FastAPI Service & Risk Engine                     |
-|    app/main.py  +  app/risk_engine.py (Port 8000, CORS Enabled)       |
-|    - GET  /health               - POST /etl/ingest/{symbol}           |
-|    - GET  /market/spot/{symbol} - GET  /analytics/{symbol}            |
-|    - POST /pricing/greeks       - POST /risk/portfolio-var            |
-+-----------------------------------+-----------------------------------+
-                                    |
-                                    v
-+-----------------------------------------------------------------------+
-|           React + TypeScript + Tailwind + Recharts Terminal           |
-|    frontend/src/ (Vite Port 5173)                                     |
-|    - Option Pricer & Payoff | Portfolio & VaR | Option Chain & PCR    |
-+-----------------------------------------------------------------------+
++-----------------------------------------------------------------------------------+
+|                     React 19 + Vite + TypeScript Terminal (:5173)                 |
+|  - Tab 1: Black-Scholes vs. Merton BSM Pricer & Payoff Cone (Recharts)            |
+|  - Tab 2: Multi-Leg Strategy Builder, Delta-Gamma VaR & 7x3 Stress Matrix         |
+|  - Tab 3: Live Option Chain + Fullscreen Pro Chart (Lightweight Charts v5 + SVG)  |
++-----------------------------------------+-----------------------------------------+
+                                          |
+                        REST JSON + Event-Driven WebSocket
+                      (/pricing/*, /risk/*, /analytics/*, /ws/market/*)
+                                          |
+                                          v
++-----------------------------------------+-----------------------------------------+
+|                        FastAPI Backend Service (:8000 / :8080)                    |
+|  - app/main.py            Non-blocking async routes, CORS & dual-loop WS push     |
+|  - app/reconciliation.py  Put-call parity, carry & spot-candle invariant audit    |
++--------------------+-----------------------------------------+--------------------+
+                     |                                         |
+                     v                                         v
++--------------------+--------------------+   +----------------+--------------------+
+|       Quant Pricing & Risk Engine       |   |    Multi-Exchange ETL & Storage     |
+|  - app/quant_math.py (BS, Merton, B76,  |   |  - app/data_ingestor.py (NSE, BSE,  |
+|    C math.erf CDF/PDF, cached brentq)   |   |    yfinance OHLCV, settled fallback)|
+|  - app/risk_engine.py (VaR, SEBI/NSE    |   |  - app/database.py (SQLAlchemy +    |
+|    margin, statutory fees, payoff grid) |   |    SQL CTE PCR & OI aggregations)   |
++-----------------------------------------+   +-------------------------------------+
 ```
+
+### Tech Stack
+- **Backend:** Python 3.11, FastAPI, Uvicorn, Pydantic v2, SciPy (`brentq`, `norm`), NumPy, Pandas, SQLAlchemy (SQLite CTE analytics), `curl_cffi`, `yfinance`.
+- **Frontend:** React 19, TypeScript, Vite 8, Tailwind CSS v4, TradingView `lightweight-charts` v5, Recharts, Lucide Icons.
+- **Testing & Linting:** `pytest`, FastAPI `TestClient` (REST + WebSocket), Node native TypeScript test runner (`node:test`), `oxlint`, `tsc -b`.
+- **Containerization & CI:** Docker (`python:3.11-slim`), Docker Compose, GitHub Actions (`.github/workflows/ci.yml`).
 
 ---
 
-## Project Structure
+## Verification & CI Suite
 
-```text
-nse-options-risk-engine/
-├── .github/workflows/ci.yml        # GitHub Actions CI pipeline (Python 3.12 + pytest)
-├── app/
-│   ├── __init__.py
-│   ├── main.py                     # FastAPI lifespan, CORS, Pydantic schemas & routes
-│   ├── quant_math.py               # Black-Scholes-Merton pricing, Greeks & Brent IV solver
-│   ├── risk_engine.py              # Portfolio Greeks roll-up & Delta-Normal / Delta-Gamma VaR
-│   ├── database.py                 # SQLAlchemy ORM & SQL CTE PCR / Strikes-OI analytics
-│   └── data_ingestor.py            # yfinance spot/RV + NSE option chain ETL & skew fallback
-├── frontend/
-│   ├── package.json                # React 19, TypeScript, Tailwind CSS v4, Recharts, Lucide
-│   ├── vite.config.ts              # Vite + Tailwind plugin configuration (port 5173)
-│   └── src/
-│       ├── App.tsx                 # Top institutional navigation header & 3-tab shell
-│       ├── api/client.ts           # Typed FastAPI fetch client & INR/OI formatters
-│       └── components/
-│           ├── OptionPricerTab.tsx # Tab 1: BSM pricer, 6 Greek KPIs & Payoff AreaChart
-│           ├── PortfolioVarTab.tsx # Tab 2: Multi-leg straddle book & VaR BarChart
-│           └── OptionChainTab.tsx  # Tab 3: SQL ETL trigger, PCR KPIs & Strike OI BarChart
-├── tests/
-│   ├── test_quant_math.py          # Pricing, Greeks, IV, Straddle VaR & API integration tests
-│   ├── test_risk_engine.py         # 2026 NSE lot-size & convexity VaR unit tests
-│   └── test_api_and_etl.py         # SQL CTE batch isolation, yfinance & CORS tests
-├── Dockerfile                      # Production backend container image (port 8000)
-├── requirements.txt                # Python dependencies
-├── run.py                          # One-command full-stack launcher (:8000 + :5173)
-└── README.md
-```
+Every `push` and `pull_request` to `main` runs [`.github/workflows/ci.yml`](.github/workflows/ci.yml):
+
+1. **Backend Quantitative & API Suite (`pytest -v` — `41` tests across 3 modules):**
+   - `tests/test_quant_math.py`: Put-call parity, boundary regimes (`T -> 0`, `σ -> 0`), finite-difference Greek verification, bounded BSM & Black-76 IV round-trips, `/health` liveness, and `ALLOWED_ORIGINS` CORS parsing.
+   - `tests/test_risk_engine.py`: 2026 6-index lot-size scaling, Black-Scholes (`q = 0`) vs. Merton BSM (`q > 0`) separation, short-straddle negative-gamma convexity VaR (`Delta-Gamma VaR > Delta-Normal VaR`), SPAN/ELM margin offsets, statutory fee deductions, and exact `S = 0` analytical `max_profit` for long puts.
+   - `tests/test_api_and_etl.py`: NSE/BSE lot-to-share OI scaling, `₹0.05` broker tick preservation, expired-contract rollover, SQL CTE batch isolation, invariant audit checks, and `/ws/market/{symbol}` WebSocket frame streaming.
+2. **Frontend Indicator & Production Build Suite (`npm ci && npm run test && npm run build` — `3` indicator test suites + strict TypeScript build):**
+   - `frontend/tests/indicators.test.ts`: Validates `SMA`/`EMA`, `09:15 IST` session-boundary `Intraday VWAP` reset, `Bollinger Bands (20, 2)`, `Supertrend (10, 3)`, `RSI (14)`, `MACD (12, 26, 9)`, `PDH/PDL/PDC` extraction, and `Heikin-Ashi` candle invariants, followed by `tsc -b && vite build`.
 
 ---
 
-## Local Setup & Execution
+## Quick Start (Local & Docker)
 
-### 1. Backend Environment Setup (`Python 3.12+`)
+### 1. Local Development (`.venv` + Vite)
 
-**Windows (PowerShell):**
-```powershell
-Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-```
-
-**Linux / macOS:**
+**Backend (`http://127.0.0.1:8000`):**
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
+python -m venv .venv
+# Windows PowerShell:
+.\.venv\Scripts\Activate.ps1
+# Linux / macOS:
+# source .venv/bin/activate
+
 pip install -r requirements.txt
+uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-### 2. Frontend Setup (`Node.js 20+`)
-
+**Frontend (`http://127.0.0.1:5173`):**
 ```bash
 cd frontend
 npm install
-npm run build
-cd ..
+npm run dev -- --host 127.0.0.1 --port 5173
 ```
 
-### 3. Run Both FastAPI Backend & React Frontend
+*(Or launch both servers together from the repo root with `python run.py`.)*
 
-**Option A — Single-command full-stack launcher:**
+**Run Test Suites Locally:**
 ```bash
-python run.py
-```
-
-**Option B — Separate terminals:**
-
-*Terminal 1 (FastAPI Backend on `http://127.0.0.1:8000`):*
-```bash
-uvicorn app.main:app --port 8000
-```
-
-*Terminal 2 (Vite React Frontend on `http://127.0.0.1:5173`):*
-```bash
-cd frontend
-npm run dev -- --port 5173
-```
-
-- **Trading Terminal UI**: `http://127.0.0.1:5173`
-- **Interactive Swagger UI**: `http://127.0.0.1:8000/docs`
-- **Health Probe**: `http://127.0.0.1:8000/health`
-
-### 4. Run Automated Tests
-
-```bash
+# Backend (41 tests)
 pytest -v
+
+# Frontend (3 indicator suites + production TypeScript/Vite build)
+cd frontend && npm run test && npm run build
 ```
 
-### 5. Docker Build & Run (Backend API)
+### 2. Docker (Containerized API on Port `8080`)
 
 ```bash
 docker build -t nse-options-risk-engine .
-docker run -p 8000:8000 nse-options-risk-engine
+docker run --rm -p 8080:8080 nse-options-risk-engine
 ```
+
+Verify container health and interactive OpenAPI docs:
+- Health probe: `http://localhost:8080/health`
+- Swagger UI: `http://localhost:8080/docs`
 
 ---
 
-## Sample API Requests
+## Screenshots
 
-### 1. Single-Option BSM Pricing & Greeks (`POST /pricing/greeks`)
+<!--
+Drop 2–3 cropped 16:9 screenshots or a short 10–15s GIF under `assets/` and uncomment below:
+1. `assets/tab3-option-chain-and-chart.png` — Live NSE Option Chain + Fullscreen Pro Chart (VWAP, Supertrend, Fib/R:R drawing tools)
+2. `assets/tab2-portfolio-delta-gamma-var.png` — Multi-Leg Strategy Payoff, 99% Delta-Gamma VaR & 2D Spot x IV Stress Matrix
+3. `assets/tab1-bs-vs-merton-pricer.png` — Side-by-side Black-Scholes (q=0) vs. Merton BSM (q=1.2%) Pricer & ±1σ Expected Move Cone
+-->
 
-```json
-{
-  "spot": 24200.0,
-  "strike": 24200.0,
-  "days_to_expiry": 7,
-  "volatility": 0.145,
-  "risk_free_rate": 0.068,
-  "option_type": "CE"
-}
-```
+> _Screenshots / terminal demo GIF placeholder — add captures to `assets/` and link here._
 
-### 2. Portfolio Greeks & 1-Day 99% Delta-Gamma VaR (`POST /risk/portfolio-var`)
+---
 
-Short 2-lot ATM NIFTY straddle (`quantity = -130` CE and `-130` PE):
+## Disclaimer
 
-```json
-{
-  "spot": 24200.0,
-  "risk_free_rate": 0.068,
-  "annual_vol": 0.145,
-  "confidence_level": 0.99,
-  "positions": [
-    {
-      "strike": 24200.0,
-      "days_to_expiry": 7,
-      "option_type": "CE",
-      "quantity": -130,
-      "iv": 0.145
-    },
-    {
-      "strike": 24200.0,
-      "days_to_expiry": 7,
-      "option_type": "PE",
-      "quantity": -130,
-      "iv": 0.145
-    }
-  ]
-}
-```
-
-### 3. Live Market Context, Option Chain ETL & SQL CTE Analytics
-
-```bash
-# Fetch live yfinance spot & 30-day annualized realized volatility
-curl "http://127.0.0.1:8000/market/spot/NIFTY"
-
-# Ingest latest NIFTY option chain into SQLite
-curl -X POST "http://127.0.0.1:8000/etl/ingest/NIFTY?days_to_expiry=7"
-
-# Query SQL CTE PCR, Support, Resistance, and per-strike OI breakdown
-curl "http://127.0.0.1:8000/analytics/NIFTY"
-```
+This software is built strictly for quantitative finance education, derivative risk modeling, and engineering portfolio demonstration; it does not constitute investment or trading advice.
